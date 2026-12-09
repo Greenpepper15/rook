@@ -11,10 +11,10 @@ Notes for the v1.22.0 release, including breaking changes and new features.
 
 ## Breaking Changes
 
-- Object: Multisite teardown is stricter when a finalizer was removed by force: a CephObjectZone whose zone group CR is
-  gone, and a multisite CephObjectStore whose zone/zone group/realm CR chain cannot be resolved, now block their
-  deletion with an error instead of skipping the Ceph-side cleanup. Recreate the missing CR, or remove the blocked CR's
-  finalizer by hand to abandon the cleanup.
+- Object: Multisite teardown is stricter when a finalizer was removed by force: a CephObjectZone whose zone group or
+  realm CR is gone, and a multisite CephObjectStore whose zone/zone group/realm CR chain cannot be resolved, now block
+  their deletion with an error instead of skipping the Ceph-side cleanup. Recreate the missing CR, or remove the blocked
+  CR's finalizer by hand to abandon the cleanup.
 
 ## Features
 
@@ -38,5 +38,5 @@ Notes for the v1.22.0 release, including breaking changes and new features.
 - Object: `CephObjectStore` (single-site) and `CephObjectRealm` (multisite) gained `rootPoolNamespaceStrategy: RealmName`,
   which stores a new realm's RGW topology records (realm/zonegroup/zone/period) in the RADOS namespace of `.rgw.root`
   named after the realm, instead of sharing the un-namespaced `.rgw.root` across all object stores. The resolved
-  location is published in the store's and realm's `status.rootPool`. See
-  [Namespacing the RGW topology pool](Documentation/Storage-Configuration/Object-Storage-RGW/object-storage.md#namespacing-the-rgw-topology-pool).
+  location is published in the store's and realm's `status.rootPool`. See the "Namespacing the RGW topology pool"
+  section of the object storage documentation.
