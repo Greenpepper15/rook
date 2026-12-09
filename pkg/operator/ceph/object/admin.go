@@ -50,6 +50,13 @@ type Context struct {
 	Realm       string
 	ZoneGroup   string
 	Zone        string
+
+	// RootPoolNamespace, when set, is the RADOS namespace of the `.rgw.root` pool holding the
+	// realm's topology records (spec rootPoolNamespaceStrategy). Every radosgw-admin
+	// invocation through this context gets the four rgw_*_root_pool overrides, so
+	// provisioning and teardown resolve the same records as the RGW daemons. When empty, no
+	// overrides are emitted and radosgw-admin resolves its defaults.
+	RootPoolNamespace string
 }
 
 func (c *Context) NsName() types.NamespacedName {
@@ -134,7 +141,7 @@ func NewMultisiteContext(context *clusterd.Context, clusterInfo *cephclient.Clus
 		return nil, err
 	}
 
-	realmName, zoneGroupName, zoneName, err := getMultisiteForObjectStore(clusterInfo.Context, context, &store.Spec, store.Namespace, store.Name)
+	realmName, zoneGroupName, zoneName, rootPoolNamespace, err := getMultisiteForObjectStore(clusterInfo.Context, context, &store.Spec, store.Namespace, store.Name)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to get realm/zone group/zone for object store %q", nsName)
 	}
@@ -142,6 +149,7 @@ func NewMultisiteContext(context *clusterd.Context, clusterInfo *cephclient.Clus
 	objContext.Realm = realmName
 	objContext.ZoneGroup = zoneGroupName
 	objContext.Zone = zoneName
+	objContext.RootPoolNamespace = rootPoolNamespace
 	return objContext, nil
 }
 
@@ -257,6 +265,15 @@ func RunAdminCommandNoMultisiteWithTimeout(c *Context, expectJSON bool, timeout 
 	var output, stderr string
 	var err error
 	nsName := controller.NsName(c.clusterInfo.Namespace, c.Name)
+
+	// rootPoolNamespaceStrategy: resolve the realm's topology records from their RADOS
+	// namespace. Built as a fresh slice because args may alias a caller's slice that is
+	// appended to again on retries.
+	if c.RootPoolNamespace != "" {
+		withRootPool := make([]string, 0, len(args)+len(rootPoolOptionNames))
+		withRootPool = append(withRootPool, args...)
+		args = append(withRootPool, rootPoolArgs(rootPoolLocation(c.RootPoolNamespace))...)
+	}
 
 	// If Multus is enabled we proxy all the command to the mgr sidecar
 	if c.clusterInfo.NetworkSpec.IsMultus() {

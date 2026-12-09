@@ -689,6 +689,8 @@ func TestCephObjectStoreControllerMultisite(t *testing.T) {
 			Kind: "CephObjectRealm",
 		},
 		Spec: cephv1.ObjectRealmSpec{},
+		// the store controller resolves the realm's published root pool location
+		Status: &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root"},
 	}
 
 	objectStore := &cephv1.CephObjectStore{
@@ -924,6 +926,8 @@ func TestCephObjectStoreControllerZoneNotReady(t *testing.T) {
 			Kind: "CephObjectRealm",
 		},
 		Spec: cephv1.ObjectRealmSpec{},
+		// the store controller resolves the realm's published root pool location
+		Status: &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root"},
 	}
 
 	objectStore := &cephv1.CephObjectStore{
@@ -1557,6 +1561,8 @@ func TestKeyRotation(t *testing.T) {
 			Kind: "CephObjectRealm",
 		},
 		Spec: cephv1.ObjectRealmSpec{},
+		// the store controller resolves the realm's published root pool location
+		Status: &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root"},
 	}
 
 	objectStore := &cephv1.CephObjectStore{

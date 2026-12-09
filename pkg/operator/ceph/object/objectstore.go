@@ -229,35 +229,51 @@ func deleteSingleSiteRealmAndPools(objContext *Context, spec cephv1.ObjectStoreS
 	return nil
 }
 
-// This is used for quickly getting the name of the realm, zone group, and zone for an object-store to pass into a Context
-func getMultisiteForObjectStore(ctx context.Context, clusterdContext *clusterd.Context, spec *cephv1.ObjectStoreSpec, namespace, name string) (string, string, string, error) {
+// This is used for quickly getting the name of the realm, zone group, zone, and `.rgw.root`
+// namespace (spec rootPoolNamespaceStrategy) for an object-store to pass into a Context
+func getMultisiteForObjectStore(ctx context.Context, clusterdContext *clusterd.Context, spec *cephv1.ObjectStoreSpec, namespace, name string) (string, string, string, string, error) {
 	if spec.IsExternal() {
 		// In https://github.com/rook/rook/issues/6342, it was determined that
 		// a multisite context isn't needed for external mode CephObjectStores.
 		// The context is only needed for managing an object store, which isn't
 		// happening in external mode.
-		return "", "default", "default", nil
+		return "", "default", "default", "", nil
 	}
 	if spec.IsMultisite() {
 		zone, err := clusterdContext.RookClientset.CephV1().CephObjectZones(namespace).Get(ctx, spec.Zone.Name, metav1.GetOptions{})
 		if err != nil {
-			return "", "", "", errors.Wrapf(err, "failed to find zone for object-store %q", name)
+			return "", "", "", "", errors.Wrapf(err, "failed to find zone for object-store %q", name)
 		}
 
 		zonegroup, err := clusterdContext.RookClientset.CephV1().CephObjectZoneGroups(namespace).Get(ctx, zone.Spec.ZoneGroup, metav1.GetOptions{})
 		if err != nil {
-			return "", "", "", errors.Wrapf(err, "failed to find zone group for object-store %q", name)
+			return "", "", "", "", errors.Wrapf(err, "failed to find zone group for object-store %q", name)
 		}
 
 		realm, err := clusterdContext.RookClientset.CephV1().CephObjectRealms(namespace).Get(ctx, zonegroup.Spec.Realm, metav1.GetOptions{})
 		if err != nil {
-			return "", "", "", errors.Wrapf(err, "failed to find realm for object-store %q", name)
+			return "", "", "", "", errors.Wrapf(err, "failed to find realm for object-store %q", name)
 		}
 
-		return realm.Name, zonegroup.Name, zone.Name, nil
+		rootPoolNamespace, err := RealmRootPoolNamespace(realm)
+		if err != nil {
+			return "", "", "", "", errors.Wrapf(err, "failed to resolve the root pool location for object-store %q", name)
+		}
+
+		return realm.Name, zonegroup.Name, zone.Name, rootPoolNamespace, nil
 	}
 
-	return name, name, name, nil
+	// single-site: the store owns rootPoolNamespaceStrategy and the realm is named after the
+	// store, so the location derives from the store's own spec
+	location, err := DeriveRootPoolLocation(spec.RootPoolNamespaceStrategy, name)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	rootPoolNamespace, err := ParseRootPoolLocation(location)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	return name, name, name, rootPoolNamespace, nil
 }
 
 func CheckZoneIsMaster(objContext *Context) (bool, error) {
