@@ -20,8 +20,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -200,12 +201,7 @@ func RadosNamespacesWithObjects(context *clusterd.Context, clusterInfo *ClusterI
 		found[namespace] = struct{}{}
 	}
 
-	namespaces := make([]string, 0, len(found))
-	for namespace := range found {
-		namespaces = append(namespaces, namespace)
-	}
-	sort.Strings(namespaces)
-	return namespaces, nil
+	return slices.Sorted(maps.Keys(found)), nil
 }
 
 // RadosRemoveObject idempotently removes a rados object from the given pool and namespace.

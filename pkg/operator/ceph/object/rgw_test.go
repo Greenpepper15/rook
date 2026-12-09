@@ -278,7 +278,9 @@ func TestDeleteStoreDeletesGatewaysFirst(t *testing.T) {
 		},
 		clusterSpec: &cephv1.ClusterSpec{},
 	}
-	c.deleteStore()
+	// the multisite context is nil-tolerated: this test only asserts deployment teardown,
+	// which runs before any Ceph-side realm/pool cleanup
+	c.deleteStore(nil)
 
 	assert.Equal(t, []string{"client.rgw.my.store.a"}, authDeleted)
 	assert.Equal(t, 0, gatewaysLeftAtAuthDelete, "the store's gateways should be gone before their keys are deleted")

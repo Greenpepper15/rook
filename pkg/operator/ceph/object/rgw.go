@@ -264,7 +264,7 @@ func (c *clusterConfig) startRGWPods(realmName, zoneGroupName, zoneName string, 
 
 // Delete the object store.
 // WARNING: This is a very destructive action that deletes all metadata and data pools.
-func (c *clusterConfig) deleteStore() {
+func (c *clusterConfig) deleteStore(objContext *Context) {
 	nsName := controller.NsName(c.store.Namespace, c.store.Name)
 	log.NamedInfo(nsName, logger, "deleting object store")
 
@@ -284,24 +284,18 @@ func (c *clusterConfig) deleteStore() {
 			}
 		}
 
-		// Delete the realm and pools.
-		// NewMultisiteContext may return nil objContext when the CephObjectStore references a
-		// CephObjectZone (spec.zone.name is set) and the zone, zone group, or realm CR is already
-		// gone. Each of them waits for the resources that reference it, so this happens only in
-		// corner cases, such as a finalizer that was removed by hand.
-		// Guard against nil to avoid a panic in that case — realm/pool cleanup is best-effort anyway.
-		objContext, err := NewMultisiteContext(c.context, c.clusterInfo, c.store)
-		if err != nil {
-			log.NamedError(nsName, logger, "failed to set multisite on object store %q. Error: %v", c.store.Name, err)
-		}
-
+		// The reconcile's deletion path resolved the multisite context before any teardown
+		// work began and blocked a multisite deletion when it could not resolve the chain.
+		// Reuse that resolution instead of resolving again here, after the deployment
+		// teardown window, where a transient failure would silently skip the Ceph-side
+		// cleanup. A nil context can only come from the single-site NotFound tolerance,
+		// where there is no multisite cleanup to skip.
 		if objContext != nil {
 			objContext.Endpoint = c.store.Status.Info["endpoint"]
 
 			disableRGWDashboard(objContext)
 
-			err = deleteRealmAndPools(objContext, c.store.Spec)
-			if err != nil {
+			if err := deleteRealmAndPools(objContext, c.store.Spec); err != nil {
 				log.NamedError(nsName, logger, "failed to delete the realm and pools. Error: %v", err)
 			}
 		} else {

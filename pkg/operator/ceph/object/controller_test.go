@@ -865,6 +865,190 @@ func TestCephObjectStoreControllerMultisite(t *testing.T) {
 	})
 }
 
+// TestCephObjectStoreControllerMultisiteNamespacedRootPool runs the multisite machinery of
+// TestCephObjectStoreControllerMultisite against a realm provisioned with
+// rootPoolNamespaceStrategy: the store follows the realm's published root pool location, and the
+// store's deletion blocks while the realm has not published one.
+func TestCephObjectStoreControllerMultisiteNamespacedRootPool(t *testing.T) {
+	ctx := t.Context()
+	capnslog.SetGlobalLogLevel(capnslog.DEBUG)
+	os.Setenv("ROOK_LOG_LEVEL", "DEBUG")
+	var deploymentsUpdated *[]*apps.Deployment
+	updateDeploymentAndWait, deploymentsUpdated = testopk8s.UpdateDeploymentAndWaitStub()
+	testopk8s.ClearDeploymentsUpdated(deploymentsUpdated)
+
+	zoneName := "zone-a"
+	zoneGroupName := "zonegroup-a"
+	realmName := "realm-a"
+
+	commitConfigChangesOrig := commitConfigChanges
+	defer func() { commitConfigChanges = commitConfigChangesOrig }()
+	commitConfigChanges = func(c *Context) error { return nil }
+
+	currentAndDesiredCephVersion = func(ctx context.Context, rookImage string, namespace string, jobName string, ownerInfo *k8sutil.OwnerInfo, context *clusterd.Context, cephClusterSpec *cephv1.ClusterSpec, clusterInfo *client.ClusterInfo) (*cephver.CephVersion, *cephver.CephVersion, error) {
+		return &cephver.Squid, &cephver.Squid, nil
+	}
+
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectZone{}, &cephv1.CephObjectZoneList{}, &cephv1.CephCluster{}, &cephv1.CephClusterList{}, &cephv1.CephObjectStore{}, &cephv1.CephObjectStoreList{})
+
+	req := reconcile.Request{
+		NamespacedName: types.NamespacedName{
+			Name:      store,
+			Namespace: namespace,
+		},
+	}
+
+	newObjectRealm := func(status *cephv1.ObjectRealmStatus) *cephv1.CephObjectRealm {
+		return &cephv1.CephObjectRealm{
+			ObjectMeta: metav1.ObjectMeta{Name: realmName, Namespace: namespace},
+			TypeMeta:   metav1.TypeMeta{Kind: "CephObjectRealm"},
+			Spec:       cephv1.ObjectRealmSpec{RootPoolNamespaceStrategy: cephv1.RootPoolNamespaceStrategyRealmName},
+			Status:     status,
+		}
+	}
+	newObjectStore := func() *cephv1.CephObjectStore {
+		objectStore := &cephv1.CephObjectStore{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       store,
+				Namespace:  namespace,
+				Finalizers: []string{"cephobjectstore.ceph.rook.io"},
+			},
+			TypeMeta: metav1.TypeMeta{Kind: "CephObjectStore"},
+			Spec:     cephv1.ObjectStoreSpec{},
+		}
+		objectStore.Spec.Zone.Name = zoneName
+		objectStore.Spec.Gateway.Port = 80
+		return objectStore
+	}
+
+	newEnvironment := func(t *testing.T, objectRealm *cephv1.CephObjectRealm, objectStore *cephv1.CephObjectStore) *ReconcileCephObjectStore {
+		t.Helper()
+
+		cephCluster := &cephv1.CephCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: namespace, Namespace: namespace},
+			Status: cephv1.ClusterStatus{
+				Phase:      k8sutil.ReadyStatus,
+				CephStatus: &cephv1.CephStatus{Health: "HEALTH_OK"},
+			},
+		}
+		objectZone := &cephv1.CephObjectZone{
+			ObjectMeta: metav1.ObjectMeta{Name: zoneName, Namespace: namespace},
+			TypeMeta:   metav1.TypeMeta{Kind: "CephObjectZone"},
+			Spec:       cephv1.ObjectZoneSpec{ZoneGroup: zoneGroupName},
+			Status:     &cephv1.Status{Phase: k8sutil.ReadyStatus},
+		}
+		objectZoneGroup := &cephv1.CephObjectZoneGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: zoneGroupName, Namespace: namespace},
+			TypeMeta:   metav1.TypeMeta{Kind: "CephObjectZoneGroup"},
+			Spec:       cephv1.ObjectZoneGroupSpec{Realm: realmName},
+		}
+
+		executor := &exectest.MockExecutor{
+			MockExecuteCommandWithOutput: func(command string, args ...string) (string, error) {
+				if args[0] == "status" {
+					return `{"fsid":"c47cac40-9bee-4d52-823b-ccd803ba5bfe","health":{"checks":{},"status":"HEALTH_OK"},"pgmap":{"num_pgs":100,"pgs_by_state":[{"state_name":"active+clean","count":100}]}}`, nil
+				}
+				if args[0] == "auth" && args[1] == "get-or-create-key" {
+					return rgwCephAuthGetOrCreateKey, nil
+				}
+				if args[0] == "osd" && args[1] == "pool" && args[2] == "get" {
+					return "", errors.New("test pool does not exit yet")
+				}
+				if args[0] == "osd" && args[1] == "lspools" {
+					return `[{"poolnum":1,"poolname":"zone-a.rgw.control"},{"poolnum":2,"poolname":"zone-a.rgw.meta"},{"poolnum":3,"poolname":"zone-a.rgw.log"},{"poolnum":4,"poolname":"zone-a.rgw.buckets.index"},{"poolnum":5,"poolname":"zone-a.rgw.buckets.non-ec"},{"poolnum":6,"poolname":"zone-a.rgw.otp"},{"poolnum":7,"poolname":"zone-a.rgw.buckets.data"},{"poolnum":8,"poolname":".rgw.root"}]`, nil
+				}
+				if args[0] == "versions" {
+					return dummyVersionsRaw, nil
+				}
+				return "", nil
+			},
+			MockExecuteCommandWithTimeout: func(timeout time.Duration, command string, args ...string) (string, error) {
+				if args[0] == "realm" && args[1] == "list" {
+					return realmListMultisiteJSON, nil
+				}
+				if args[0] == "realm" && args[1] == "get" {
+					return realmGetMultisiteJSON, nil
+				}
+				if args[0] == "zonegroup" && (args[1] == "get" || args[1] == "modify") {
+					return zoneGroupGetMultisiteJSONWithEndpoint, nil
+				}
+				if args[0] == "zone" && args[1] == "get" {
+					return zoneGetMultisiteJSON, nil
+				}
+				if args[0] == "user" && args[1] == "create" {
+					return userCreateJSON, nil
+				}
+				return "", nil
+			},
+		}
+
+		clientset := test.New(t, 3)
+		c := &clusterd.Context{
+			Executor:      executor,
+			RookClientset: rookfake.NewSimpleClientset(objectRealm, objectZoneGroup, objectZone, objectStore),
+			Clientset:     clientset,
+		}
+
+		objects := []runtime.Object{objectZone, objectStore, objectZoneGroup, objectRealm, cephCluster}
+		cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(objects...).Build()
+		r := &ReconcileCephObjectStore{
+			client:           cl,
+			scheme:           s,
+			context:          c,
+			recorder:         events.NewFakeRecorder(50),
+			opManagerContext: ctx,
+		}
+
+		secret := &v1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "rook-ceph-mon", Namespace: namespace},
+			Data: map[string][]byte{
+				"fsid":         []byte(name),
+				"mon-secret":   []byte("monsecret"),
+				"admin-secret": []byte("adminsecret"),
+			},
+			Type: k8sutil.RookType,
+		}
+		_, err := r.context.Clientset.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		return r
+	}
+
+	t.Run("create an object store against a namespaced realm", func(t *testing.T) {
+		objectRealm := newObjectRealm(&cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root:realm-a"})
+		r := newEnvironment(t, objectRealm, newObjectStore())
+
+		res, err := r.Reconcile(ctx, req)
+		assert.NoError(t, err)
+		assert.False(t, res.Requeue)
+
+		updated := &cephv1.CephObjectStore{}
+		require.NoError(t, r.client.Get(ctx, req.NamespacedName, updated))
+		require.NotNil(t, updated.Status)
+		assert.Equal(t, ".rgw.root:realm-a", updated.Status.RootPool)
+	})
+
+	t.Run("deletion blocks while the realm has not published its location", func(t *testing.T) {
+		objectRealm := newObjectRealm(nil)
+		objectStore := newObjectStore()
+		objectStore.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		r := newEnvironment(t, objectRealm, objectStore)
+
+		// ReportReconcileResult folds the error into the requeueing result, so the retained
+		// finalizer and the absence of a Failure phase carry the assertion
+		res, err := r.Reconcile(ctx, req)
+		assert.NoError(t, err)
+		assert.True(t, res.Requeue || res.RequeueAfter > 0, "expected requeue while the realm location is unpublished")
+
+		updated := &cephv1.CephObjectStore{}
+		require.NoError(t, r.client.Get(ctx, req.NamespacedName, updated))
+		assert.Contains(t, updated.Finalizers, "cephobjectstore.ceph.rook.io")
+		require.NotNil(t, updated.Status)
+		assert.NotEqual(t, cephv1.ConditionFailure, updated.Status.Phase)
+	})
+}
+
 func TestCephObjectStoreControllerZoneNotReady(t *testing.T) {
 	// Verify that the object store controller requeues when the CephObjectZone
 	// is not yet Ready. This prevents a race condition where RGW starts before
@@ -1074,7 +1258,7 @@ func TestRetrieveMultisiteZone(t *testing.T) {
 		enoentErr := kexec.CodeExitError{Err: errors.New("exit status 2"), Code: int(syscall.ENOENT)}
 		r := newReconciler(enoentErr)
 
-		res, err := r.retrieveMultisiteZone(objectStore, zoneGroupName, realmName)
+		res, err := r.retrieveMultisiteZone(NewContext(r.context, r.clusterInfo, objectStore.Name), objectStore, zoneGroupName, realmName)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not found")
 		assert.NotContains(t, err.Error(), "failed with code")
@@ -1085,7 +1269,7 @@ func TestRetrieveMultisiteZone(t *testing.T) {
 		otherErr := kexec.CodeExitError{Err: errors.New("exit status 13"), Code: int(syscall.EACCES)}
 		r := newReconciler(otherErr)
 
-		res, err := r.retrieveMultisiteZone(objectStore, zoneGroupName, realmName)
+		res, err := r.retrieveMultisiteZone(NewContext(r.context, r.clusterInfo, objectStore.Name), objectStore, zoneGroupName, realmName)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed with code")
 		assert.NotContains(t, err.Error(), "not found")
@@ -1101,7 +1285,7 @@ func TestRetrieveMultisiteZone(t *testing.T) {
 		require.IsType(t, &osexec.ExitError{}, realErr)
 		r := newReconciler(realErr)
 
-		res, err := r.retrieveMultisiteZone(objectStore, zoneGroupName, realmName)
+		res, err := r.retrieveMultisiteZone(NewContext(r.context, r.clusterInfo, objectStore.Name), objectStore, zoneGroupName, realmName)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed with code")
 		assert.True(t, res.RequeueAfter > 0, "expected requeue on a zone get failure")
@@ -1113,10 +1297,44 @@ func TestRetrieveMultisiteZone(t *testing.T) {
 		// error so the caller requeues rather than proceeding.
 		r := newReconciler(errors.New("connection refused"))
 
-		res, err := r.retrieveMultisiteZone(objectStore, zoneGroupName, realmName)
+		res, err := r.retrieveMultisiteZone(NewContext(r.context, r.clusterInfo, objectStore.Name), objectStore, zoneGroupName, realmName)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed with code")
 		assert.True(t, res.RequeueAfter > 0, "expected requeue on a zone get failure")
+	})
+
+	t.Run("the probe carries the realm's root pool overrides", func(t *testing.T) {
+		// under rootPoolNamespaceStrategy the zone record lives in the realm's RADOS namespace
+		// of .rgw.root: a probe without the overrides would look at the shared pool and never
+		// find it
+		var zoneGetArgs []string
+		executor := &exectest.MockExecutor{
+			MockExecuteCommandWithTimeout: func(timeout time.Duration, command string, args ...string) (string, error) {
+				if args[0] == "zone" && args[1] == "get" {
+					zoneGetArgs = args
+					return zoneGetJSON, nil
+				}
+				return "", nil
+			},
+		}
+		r := &ReconcileCephObjectStore{
+			context:     &clusterd.Context{Executor: executor},
+			clusterInfo: client.AdminTestClusterInfo(namespace),
+		}
+		objContext := NewContext(r.context, r.clusterInfo, objectStore.Name)
+		objContext.RootPoolNamespace = "realm-a"
+
+		res, err := r.retrieveMultisiteZone(objContext, objectStore, zoneGroupName, realmName)
+		require.NoError(t, err)
+		assert.True(t, res.IsZero())
+		for _, flag := range []string{
+			"--rgw-realm-root-pool=.rgw.root:realm-a",
+			"--rgw-zonegroup-root-pool=.rgw.root:realm-a",
+			"--rgw-zone-root-pool=.rgw.root:realm-a",
+			"--rgw-period-root-pool=.rgw.root:realm-a",
+		} {
+			assert.Contains(t, zoneGetArgs, flag)
+		}
 	})
 }
 
@@ -1869,7 +2087,9 @@ func TestReconcileStoreRootPoolLocation(t *testing.T) {
 		store := newStore()
 		r := newTestReconciler(store)
 		require.NoError(t, r.reconcileRootPoolLocation(store, nsName))
-		assert.Equal(t, ".rgw.root", getStore(t, r).Status.RootPool)
+		updated := getStore(t, r)
+		require.NotNil(t, updated.Status)
+		assert.Equal(t, ".rgw.root", updated.Status.RootPool)
 	})
 
 	t.Run("a store provisioned before the field existed is pinned to the shared location", func(t *testing.T) {
@@ -1896,5 +2116,21 @@ func TestReconcileStoreRootPoolLocation(t *testing.T) {
 		store.Spec.RootPoolNamespaceStrategy = "MetaPool"
 		r := newTestReconciler(store)
 		assert.Error(t, r.reconcileRootPoolLocation(store, nsName))
+	})
+
+	t.Run("a namespaced store deleted before provisioning publishes before any other status write", func(t *testing.T) {
+		// pins the invariant the reconcile ordering relies on: even on the deletion path, the
+		// store's first status write already carries rootPool, so a later reconcile cannot
+		// misread the CR as one provisioned before the field existed
+		store := newStore()
+		store.Spec.RootPoolNamespaceStrategy = cephv1.RootPoolNamespaceStrategyRealmName
+		store.Finalizers = []string{"cephobjectstore.ceph.rook.io"}
+		now := metav1.Now()
+		store.DeletionTimestamp = &now
+		r := newTestReconciler(store)
+		require.NoError(t, r.reconcileRootPoolLocation(store, nsName))
+		updated := getStore(t, r)
+		require.NotNil(t, updated.Status)
+		assert.Equal(t, ".rgw.root:my-store", updated.Status.RootPool)
 	})
 }

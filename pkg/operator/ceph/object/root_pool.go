@@ -19,12 +19,20 @@ package object
 import (
 	"encoding/json"
 	"strings"
+	"syscall"
 
 	"github.com/pkg/errors"
 	cephv1 "github.com/rook/rook/pkg/apis/ceph.rook.io/v1"
 	cephclient "github.com/rook/rook/pkg/daemon/ceph/client"
+	cephconfig "github.com/rook/rook/pkg/operator/ceph/config"
+	"github.com/rook/rook/pkg/util/exec"
 	"github.com/rook/rook/pkg/util/log"
 )
+
+// ErrRootPoolLocationNotPublished reports a realm CR whose controller has not published
+// status.rootPool yet — the state of every realm for a moment after an operator upgrade and
+// in an all-at-once multisite apply. Consumers treat it as wait-and-requeue, not a failure.
+var ErrRootPoolLocationNotPublished = errors.New("the realm has not published its root pool location in status.rootPool yet")
 
 // RGW and radosgw-admin resolve the pools holding the RGW topology records (realm, zone group,
 // zone, and period) from the four rgw_*_root_pool config options, each defaulting to the shared
@@ -68,7 +76,7 @@ func SharedRootPoolLocation() string {
 func rootPoolArgs(location string) []string {
 	args := make([]string, 0, len(rootPoolOptionNames))
 	for _, option := range rootPoolOptionNames {
-		args = append(args, "--"+strings.ReplaceAll(option, "_", "-")+"="+location)
+		args = append(args, cephconfig.NewFlag(option, location))
 	}
 	return args
 }
@@ -107,7 +115,7 @@ func ParseRootPoolLocation(location string) (string, error) {
 // knows the field yet.
 func RealmRootPoolLocation(realm *cephv1.CephObjectRealm) (string, error) {
 	if realm.Status == nil || realm.Status.RootPool == "" {
-		return "", errors.Errorf("realm %q has not published its root pool location in status.rootPool yet", realm.Name)
+		return "", errors.Wrapf(ErrRootPoolLocationNotPublished, "realm %q", realm.Name)
 	}
 	if _, err := ParseRootPoolLocation(realm.Status.RootPool); err != nil {
 		return "", errors.Wrapf(err, "realm %q published an invalid root pool location in status.rootPool", realm.Name)
@@ -136,8 +144,8 @@ func listRealmsAtRootPoolLocation(objContext *Context, namespace string) ([]stri
 	args := append([]string{"realm", "list"}, rootPoolArgs(rootPoolLocation(namespace))...)
 	output, err := RunAdminCommandNoMultisite(&locationContext, true, args...)
 	if err != nil {
-		// exit status 2 means no realm exists at the location
-		if strings.Index(err.Error(), "exit status 2") == 0 {
+		// ENOENT means no realm exists at the location
+		if code, extractErr := exec.ExtractExitCode(err); extractErr == nil && code == int(syscall.ENOENT) {
 			return []string{}, nil
 		}
 		return nil, err

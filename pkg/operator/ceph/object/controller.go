@@ -18,6 +18,7 @@ package object
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -314,10 +315,22 @@ func (r *ReconcileCephObjectStore) reconcile(request reconcile.Request) (reconci
 	// Multisite stores follow the realm CR's published location instead, external stores
 	// provision no topology records, and the deletion path runs the check separately below,
 	// after the CephCluster-gone handling, so a torn-down cluster cannot wedge on it.
-	if cephObjectStore.GetDeletionTimestamp().IsZero() && !cephObjectStore.Spec.IsExternal() && !cephObjectStore.Spec.IsMultisite() {
+	if !cephObjectStore.Spec.IsExternal() && !cephObjectStore.Spec.IsMultisite() {
 		if err := r.reconcileRootPoolLocation(cephObjectStore, request.NamespacedName); err != nil {
-			result, err := r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, request.NamespacedName, "failed to resolve the object store's root pool location", err)
-			return result, *cephObjectStore, err
+			if !cephObjectStore.GetDeletionTimestamp().IsZero() && cephObjectStore.Status != nil {
+				// the deletion branch below re-runs the check after the CephCluster-gone
+				// handling and blocks on it there
+				log.NamedWarning(request.NamespacedName, logger, "deferring the unresolved root pool location to the deletion path: %v", err)
+			} else if cephObjectStore.Status == nil {
+				// never create the store's first status without rootPool, which includes the
+				// failure where the publication itself could not run: a status written below
+				// would make the next reconcile misread this CR as one provisioned before
+				// the field existed
+				return reconcile.Result{}, *cephObjectStore, errors.Wrap(err, "failed to resolve the object store's root pool location")
+			} else {
+				result, err := r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, request.NamespacedName, "failed to resolve the object store's root pool location", err)
+				return result, *cephObjectStore, err
+			}
 		}
 	}
 
@@ -445,7 +458,7 @@ func (r *ReconcileCephObjectStore) reconcile(request reconcile.Request) (reconci
 			clusterSpec: r.clusterSpec,
 			clusterInfo: r.clusterInfo,
 		}
-		cfg.deleteStore()
+		cfg.deleteStore(objCtx)
 
 		// Remove finalizer
 		err = opcontroller.RemoveFinalizer(r.opManagerContext, r.client, cephObjectStore)
@@ -574,6 +587,12 @@ func (r *ReconcileCephObjectStore) reconcile(request reconcile.Request) (reconci
 func (r *ReconcileCephObjectStore) reconcileCreateObjectStore(cephObjectStore *cephv1.CephObjectStore, namespacedName types.NamespacedName, cfg clusterConfig) (reconcile.Result, error) {
 	objContext, err := NewMultisiteContext(r.context, r.clusterInfo, cephObjectStore)
 	if err != nil {
+		if goerrors.Is(err, ErrRootPoolLocationNotPublished) {
+			// the realm controller publishes the location in its own first reconcile; wait
+			// for it like the other not-ready multisite dependencies, without flapping the
+			// store to Failure
+			return waitForRequeueIfObjectStoreNotReady, err
+		}
 		return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, namespacedName, "failed to setup object store context", err)
 	}
 
@@ -644,7 +663,7 @@ func (r *ReconcileCephObjectStore) reconcileCreateObjectStore(cephObjectStore *c
 
 		// Reconcile Ceph Zone if Multisite to ensure it exists, or else requeue the request
 		if cephObjectStore.Spec.IsMultisite() {
-			reconcileResponse, err := r.retrieveMultisiteZone(cephObjectStore, zoneGroupName, realmName)
+			reconcileResponse, err := r.retrieveMultisiteZone(objContext, cephObjectStore, zoneGroupName, realmName)
 			if err != nil {
 				return reconcileResponse, err
 			}
@@ -791,12 +810,15 @@ func (r *ReconcileCephObjectStore) publishRootPoolLocation(nsName types.Namespac
 	})
 }
 
-func (r *ReconcileCephObjectStore) retrieveMultisiteZone(store *cephv1.CephObjectStore, zoneGroupName string, realmName string) (reconcile.Result, error) {
+// retrieveMultisiteZone checks that the store's Ceph zone exists. The context must carry the
+// realm's resolved root pool namespace: under rootPoolNamespaceStrategy the zone record lives
+// in the realm's RADOS namespace of `.rgw.root`, and a probe without the overrides would look
+// at the shared pool and never find it.
+func (r *ReconcileCephObjectStore) retrieveMultisiteZone(objContext *Context, store *cephv1.CephObjectStore, zoneGroupName string, realmName string) (reconcile.Result, error) {
 	nsName := opcontroller.NsName(store.Namespace, store.Name)
 	realmArg := fmt.Sprintf("--rgw-realm=%s", realmName)
 	zoneGroupArg := fmt.Sprintf("--rgw-zonegroup=%s", zoneGroupName)
 	zoneArg := fmt.Sprintf("--rgw-zone=%s", store.Spec.Zone.Name)
-	objContext := NewContext(r.context, r.clusterInfo, store.Name)
 
 	_, err := RunAdminCommandNoMultisite(objContext, true, "zone", "get", realmArg, zoneGroupArg, zoneArg)
 	if err != nil {

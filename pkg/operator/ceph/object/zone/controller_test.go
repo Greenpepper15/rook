@@ -403,6 +403,89 @@ func TestCephObjectZoneController(t *testing.T) {
 	assert.True(t, commitChangesCalled)
 }
 
+func TestZoneDeletionBlockedWhenZoneGroupGone(t *testing.T) {
+	// The zone group CR is finalizer-gated while the zone exists, so it can only be missing
+	// after a forcibly removed finalizer. Without it the realm name — and through the realm CR
+	// the root pool location of the zone's records — cannot be resolved, so the deletion blocks
+	// instead of guessing where the records are.
+	ctx := t.Context()
+	name := "zone-a"
+	zonegroup := "zonegroup-a"
+	namespace := "rook-ceph"
+
+	objectZone := &cephv1.CephObjectZone{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         namespace,
+			Finalizers:        []string{"cephobjectzone.ceph.rook.io"},
+			DeletionTimestamp: &metav1.Time{Time: time.Now()},
+		},
+		TypeMeta: metav1.TypeMeta{
+			Kind: "CephObjectZone",
+		},
+		Spec: cephv1.ObjectZoneSpec{
+			ZoneGroup: zonegroup,
+		},
+	}
+	cephCluster := &cephv1.CephCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: namespace, Namespace: namespace},
+		Status: cephv1.ClusterStatus{
+			Phase:      k8sutil.ReadyStatus,
+			CephStatus: &cephv1.CephStatus{Health: "HEALTH_OK"},
+		},
+	}
+
+	executor := &exectest.MockExecutor{
+		MockExecuteCommandWithOutput: func(command string, args ...string) (string, error) {
+			if args[0] == "status" {
+				return `{"fsid":"c47cac40-9bee-4d52-823b-ccd803ba5bfe","health":{"checks":{},"status":"HEALTH_OK"},"pgmap":{"num_pgs":100,"pgs_by_state":[{"state_name":"active+clean","count":100}]}}`, nil
+			}
+			return "", nil
+		},
+	}
+
+	clientset := test.New(t, 3)
+	c := &clusterd.Context{
+		Executor:      executor,
+		RookClientset: rookclient.NewSimpleClientset(),
+		Clientset:     clientset,
+	}
+	secret := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "rook-ceph-mon", Namespace: namespace},
+		Data: map[string][]byte{
+			"fsid":         []byte(name),
+			"mon-secret":   []byte("monsecret"),
+			"admin-secret": []byte("adminsecret"),
+		},
+		Type: k8sutil.RookType,
+	}
+	_, err := c.Clientset.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectZone{}, &cephv1.CephObjectZoneList{}, &cephv1.CephObjectZoneGroup{}, &cephv1.CephObjectZoneGroupList{}, &cephv1.CephCluster{}, &cephv1.CephClusterList{})
+
+	// NO zone group object in the clients
+	cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(objectZone, cephCluster).Build()
+	r := &ReconcileObjectZone{
+		client:           cl,
+		scheme:           s,
+		context:          c,
+		clusterInfo:      cephclient.AdminTestClusterInfo("rook"),
+		opManagerContext: ctx,
+		recorder:         events.NewFakeRecorder(50),
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}}
+	res, _, err := r.reconcile(req)
+	require.Error(t, err)
+	assert.True(t, res.Requeue || res.RequeueAfter > 0, "expected requeue while the zone group CR is missing")
+
+	got := &cephv1.CephObjectZone{}
+	require.NoError(t, r.client.Get(ctx, req.NamespacedName, got))
+	assert.Contains(t, got.Finalizers, "cephobjectzone.ceph.rook.io")
+}
+
 // captureLogsAtLevel redirects the capnslog sink into a buffer at the given level for the
 // duration of the test, restoring the package default afterwards so later tests still log to
 // stderr and never at TRACE.

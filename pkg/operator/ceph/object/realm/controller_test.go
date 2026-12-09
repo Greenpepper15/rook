@@ -18,6 +18,7 @@ limitations under the License.
 package realm
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"strings"
@@ -45,7 +46,9 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/events"
 	kexec "k8s.io/client-go/util/exec"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -617,6 +620,112 @@ func TestReconcileRootPoolLocation(t *testing.T) {
 		_, err := r.reconcileRootPoolLocation(objectRealm)
 		assert.Error(t, err)
 	})
+
+	t.Run("publication leaves the caller's in-memory status untouched", func(t *testing.T) {
+		r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
+		objectRealm.Spec.RootPoolNamespaceStrategy = cephv1.RootPoolNamespaceStrategyRealmName
+		require.NoError(t, r.client.Update(ctx, objectRealm))
+
+		_, err := r.reconcileRootPoolLocation(objectRealm)
+		assert.NoError(t, err)
+		// the guard for "never write a first failure status without rootPool" keys off the
+		// caller's status staying nil until the publication is known to have succeeded
+		assert.Nil(t, objectRealm.Status)
+
+		updated := &cephv1.CephObjectRealm{}
+		require.NoError(t, r.client.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, updated))
+		require.NotNil(t, updated.Status)
+		assert.Equal(t, ".rgw.root:"+name, updated.Status.RootPool)
+	})
+
+	t.Run("a failed publication leaves the caller and the API object without a status", func(t *testing.T) {
+		r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
+		objectRealm.Spec.RootPoolNamespaceStrategy = cephv1.RootPoolNamespaceStrategyRealmName
+		require.NoError(t, r.client.Update(ctx, objectRealm))
+
+		// fail the realm's first status write, whichever client verb reporting.UpdateStatus uses
+		failed := false
+		failOnce := func(obj ctrlclient.Object) error {
+			if _, ok := obj.(*cephv1.CephObjectRealm); ok && !failed {
+				failed = true
+				return errors.New("induced status write failure")
+			}
+			return nil
+		}
+		r.client = interceptor.NewClient(r.client.(ctrlclient.WithWatch), interceptor.Funcs{
+			Update: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.UpdateOption) error {
+				if err := failOnce(obj); err != nil {
+					return err
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+			SubResourceUpdate: func(ctx context.Context, c ctrlclient.Client, subResourceName string, obj ctrlclient.Object, opts ...ctrlclient.SubResourceUpdateOption) error {
+				if err := failOnce(obj); err != nil {
+					return err
+				}
+				return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		})
+
+		_, err := r.reconcileRootPoolLocation(objectRealm)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to publish the realm's root pool location")
+		// a mutation surviving the failed write would defeat the caller's guard against
+		// writing a rootPool-less first failure status
+		assert.Nil(t, objectRealm.Status)
+
+		updated := &cephv1.CephObjectRealm{}
+		require.NoError(t, r.client.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, updated))
+		assert.Nil(t, updated.Status)
+	})
+}
+
+func TestRealmDeletionBlockedOnUnresolvedLocation(t *testing.T) {
+	// The location agreement check gates deletion too: consumers resolve their cleanup location
+	// from the realm's published status for as long as they exist, so a spec that disagrees with
+	// the published location blocks the deletion until it is reverted.
+	ctx := t.Context()
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}}
+
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectRealm{}, &cephv1.CephObjectRealmList{}, &cephv1.CephCluster{}, &cephv1.CephClusterList{})
+
+	realm := &cephv1.CephObjectRealm{
+		TypeMeta: metav1.TypeMeta{Kind: "CephObjectRealm"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         namespace,
+			Finalizers:        []string{"cephobjectrealm.ceph.rook.io"},
+			DeletionTimestamp: &metav1.Time{Time: time.Now()},
+		},
+		Spec: cephv1.ObjectRealmSpec{RootPoolNamespaceStrategy: cephv1.RootPoolNamespaceStrategyRealmName},
+		// the published location disagrees with the location the spec derives
+		Status: &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root"},
+	}
+	cephCluster := &cephv1.CephCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: namespace, Namespace: namespace},
+		Status:     cephv1.ClusterStatus{CephStatus: &cephv1.CephStatus{Health: "HEALTH_OK"}},
+	}
+
+	r := &ReconcileObjectRealm{
+		client:           test.NewFakeClientWithKind(s, realm, cephCluster),
+		scheme:           s,
+		context:          &clusterd.Context{Clientset: k8sfake.NewClientset(), RookClientset: rookclient.NewSimpleClientset()},
+		opManagerContext: ctx,
+		recorder:         events.NewFakeRecorder(50),
+	}
+
+	res, _, err := r.reconcile(req)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot delete the realm")
+	assert.True(t, res.Requeue || res.RequeueAfter > 0, "expected requeue while the location disagreement persists")
+
+	got := &cephv1.CephObjectRealm{}
+	require.NoError(t, r.client.Get(ctx, req.NamespacedName, got))
+	assert.Contains(t, got.Finalizers, "cephobjectrealm.ceph.rook.io")
+	// the published location is the source of truth and stays untouched
+	require.NotNil(t, got.Status)
+	assert.Equal(t, ".rgw.root", got.Status.RootPool)
 }
 
 func TestCreateCephRealmNamespaced(t *testing.T) {

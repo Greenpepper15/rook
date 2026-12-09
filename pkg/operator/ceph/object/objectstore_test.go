@@ -542,6 +542,11 @@ func TestDeleteStore(t *testing.T) {
 			".rgw.root:myobj": `{"realms":[]}`,
 		}, "myobj", true)
 	})
+	t.Run("a probed location answers ENOENT: provably empty, delete .rgw.root", func(t *testing.T) {
+		deleteStore(t, "myobj", `"myobj"`, "\tperiods.5.1", map[string]string{
+			".rgw.root": "ENOENT",
+		}, "", true)
+	})
 }
 
 func deleteStore(t *testing.T, name string, existingStores string, radosLsAllOutput string, realmsByLocation map[string]string, contextRootPoolNamespace string, expectedDeleteRootPool bool) {
@@ -621,6 +626,10 @@ func deleteStore(t *testing.T, name string, existingStores string, radosLsAllOut
 				// `rados --all ls`, so that is the discriminator.
 				if location := rootPoolFlagLocation(args); radosLsAllSeen && location != "" {
 					if realms, ok := realmsByLocation[location]; ok {
+						if realms == "ENOENT" {
+							// `realm list` exits 2 when no realm exists at the location
+							return "", kexec.CodeExitError{Err: errors.New("exit status 2"), Code: int(syscall.ENOENT)}
+						}
 						return realms, nil
 					}
 					return `{"realms":[]}`, nil

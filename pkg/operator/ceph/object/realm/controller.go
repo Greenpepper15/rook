@@ -50,6 +50,7 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -165,13 +166,14 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 	// without it marks a realm provisioned before the field existed, which lives at the
 	// shared root pool.
 	rootPoolNamespace, locationErr := r.reconcileRootPoolLocation(cephObjectRealm)
-	if locationErr != nil {
-		if cephObjectRealm.GetDeletionTimestamp().IsZero() {
-			return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, cephObjectRealm, request.NamespacedName, "failed to resolve the realm's root pool location", locationErr)
+	if locationErr != nil && cephObjectRealm.GetDeletionTimestamp().IsZero() {
+		if cephObjectRealm.Status == nil {
+			// never create the realm's first status without rootPool: a Failure status
+			// written here would make the next reconcile misread this new CR as one
+			// provisioned before the field existed
+			return reconcile.Result{}, *cephObjectRealm, errors.Wrap(locationErr, "failed to resolve the realm's root pool location")
 		}
-		// Realm deletion performs no Ceph-side work, so an unresolved location never blocks
-		// it. Consumers resolve against the published status.rootPool, which stays as is.
-		log.NamedWarning(request.NamespacedName, logger, "continuing realm deletion despite the unresolved root pool location: %v", locationErr)
+		return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, cephObjectRealm, request.NamespacedName, "failed to resolve the realm's root pool location", locationErr)
 	}
 
 	// Make sure a CephCluster is present otherwise do nothing
@@ -192,6 +194,13 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 
 	// DELETE: the CR was deleted
 	if !cephObjectRealm.GetDeletionTimestamp().IsZero() {
+		// The location agreement check gates deletion too (design: the check runs on every
+		// reconcile, also while the CR is being deleted): consumers resolve their cleanup
+		// location from this realm's published status for as long as they exist. Fix the
+		// spec, or remove the finalizer by hand to force the deletion through.
+		if locationErr != nil {
+			return waitForRequeueIfRealmNotReady, *cephObjectRealm, errors.Wrap(locationErr, "cannot delete the realm while its root pool location is unresolved")
+		}
 		// Zone groups need the realm CR to reconcile, and object stores look it up even while they
 		// are deleted, so the CR is kept until no zone group references it. Zone groups in turn
 		// wait for their zones, and zones for their object stores. The Ceph realm is not deleted.
@@ -301,11 +310,7 @@ func (r *ReconcileObjectRealm) reconcileRootPoolLocation(realm *cephv1.CephObjec
 	}
 
 	if realm.Status == nil || realm.Status.RootPool != published {
-		if realm.Status == nil {
-			realm.Status = &cephv1.ObjectRealmStatus{Phase: k8sutil.EmptyStatus}
-		}
-		realm.Status.RootPool = published
-		if err := reporting.UpdateStatus(r.client, realm); err != nil {
+		if err := r.publishRootPoolLocation(realm, published); err != nil {
 			return "", errors.Wrapf(err, "failed to publish the realm's root pool location %q", published)
 		}
 	}
@@ -314,6 +319,31 @@ func (r *ReconcileObjectRealm) reconcileRootPoolLocation(realm *cephv1.CephObjec
 		return namespace, errors.Errorf("the realm's topology records live at root pool location %q (status.rootPool) but the spec derives %q: topology records cannot be relocated; revert the rootPoolNamespaceStrategy change", published, desired)
 	}
 	return namespace, nil
+}
+
+// publishRootPoolLocation records the realm's resolved root pool location in status.rootPool
+// without touching any other status field. It deliberately leaves the caller's in-memory
+// object untouched: the caller's first-status handling keys off a nil status, and a mutation
+// surviving a failed write would defeat it.
+func (r *ReconcileObjectRealm) publishRootPoolLocation(realm *cephv1.CephObjectRealm, location string) error {
+	nsName := types.NamespacedName{Namespace: realm.Namespace, Name: realm.Name}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		fresh := &cephv1.CephObjectRealm{}
+		if err := r.client.Get(r.opManagerContext, nsName, fresh); err != nil {
+			if kerrors.IsNotFound(err) {
+				return nil
+			}
+			return errors.Wrapf(err, "failed to get realm %q to publish its root pool location", nsName.String())
+		}
+		if fresh.Status == nil {
+			fresh.Status = &cephv1.ObjectRealmStatus{Phase: k8sutil.EmptyStatus}
+		}
+		if fresh.Status.RootPool == location {
+			return nil
+		}
+		fresh.Status.RootPool = location
+		return reporting.UpdateStatus(r.client, fresh)
+	})
 }
 
 func (r *ReconcileObjectRealm) pullCephRealm(realm *cephv1.CephObjectRealm, rootPoolNamespace string) (reconcile.Result, error) {
