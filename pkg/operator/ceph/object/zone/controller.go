@@ -203,26 +203,27 @@ func (r *ReconcileObjectZone) reconcile(request reconcile.Request) (reconcile.Re
 		return reconcile.Result{}, *cephObjectZone, errors.Wrapf(err, "invalid CephObjectZone CR %q", cephObjectZone.Name)
 	}
 
-	// Make sure an ObjectZoneGroup is present
+	// Make sure an ObjectZoneGroup is present. The zone group CR is finalizer-gated while this
+	// zone exists, and the realm CR while the zone group exists, so a missing CR in the chain
+	// is transient or the result of a forcibly removed finalizer. Deletion blocks on the chain
+	// as well: without it the root pool location of the zone's records cannot be resolved, and
+	// the Ceph-side cleanup must not guess (recreate the missing CR, or remove the zone's
+	// finalizer by hand to abandon the cleanup).
 	realmName, reconcileResponse, err := r.getCephObjectZoneGroup(cephObjectZone)
 	if err != nil {
-		// If the zone is being deleted and the zone group CR is already gone, remove the finalizer
-		// so the zone CR doesn't get stuck. The zone group waits for its zones, so this happens
-		// only in corner cases, such as a zone group finalizer that was removed by hand.
-		if !cephObjectZone.GetDeletionTimestamp().IsZero() && kerrors.IsNotFound(err) {
-			log.NamedWarning(request.NamespacedName, logger, "zonegroup CRD not found during zone deletion, removing finalizer")
-			err := opcontroller.RemoveFinalizer(r.opManagerContext, r.client, cephObjectZone)
-			if err != nil {
-				return reconcile.Result{}, *cephObjectZone, errors.Wrap(err, "failed to remove finalizer")
-			}
-			return reconcile.Result{}, *cephObjectZone, nil
-		}
 		return reconcileResponse, *cephObjectZone, err
+	}
+
+	// Resolve the realm's root pool location (spec rootPoolNamespaceStrategy on the realm CR)
+	// for every radosgw-admin call this zone makes, during provisioning and during deletion.
+	rootPoolNamespace, err := r.getRootPoolNamespace(cephObjectZone.Namespace, realmName)
+	if err != nil {
+		return waitForRequeueIfObjectZoneGroupNotReady, *cephObjectZone, err
 	}
 
 	// DELETE: the CR was deleted
 	if !cephObjectZone.GetDeletionTimestamp().IsZero() {
-		res, err := r.deleteCephObjectZone(cephObjectZone, realmName)
+		res, err := r.deleteCephObjectZone(cephObjectZone, realmName, rootPoolNamespace)
 		return res, *cephObjectZone, err
 	}
 
@@ -230,13 +231,13 @@ func (r *ReconcileObjectZone) reconcile(request reconcile.Request) (reconcile.Re
 	r.updateStatus(k8sutil.ObservedGenerationNotAvailable, request.NamespacedName, k8sutil.ReconcilingStatus)
 
 	// Make sure zone group has been created in Ceph Cluster
-	reconcileResponse, err = r.reconcileCephZoneGroup(cephObjectZone, realmName)
+	reconcileResponse, err = r.reconcileCephZoneGroup(cephObjectZone, realmName, rootPoolNamespace)
 	if err != nil {
 		return reconcileResponse, *cephObjectZone, err
 	}
 
 	// Create/Update Ceph Zone
-	_, err = r.createorUpdateCephZone(cephObjectZone, realmName)
+	_, err = r.createorUpdateCephZone(cephObjectZone, realmName, rootPoolNamespace)
 	if err != nil {
 		return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, cephObjectZone, request.NamespacedName, "failed to create ceph zone", err)
 	}
@@ -250,7 +251,7 @@ func (r *ReconcileObjectZone) reconcile(request reconcile.Request) (reconcile.Re
 	return reconcile.Result{}, *cephObjectZone, nil
 }
 
-func (r *ReconcileObjectZone) createorUpdateCephZone(zone *cephv1.CephObjectZone, realmName string) (reconcile.Result, error) {
+func (r *ReconcileObjectZone) createorUpdateCephZone(zone *cephv1.CephObjectZone, realmName, rootPoolNamespace string) (reconcile.Result, error) {
 	nsName := opcontroller.NsName(zone.Namespace, zone.Name)
 	log.NamedInfo(nsName, logger, "creating object zone in zonegroup %q in realm %q", zone.Spec.ZoneGroup, realmName)
 
@@ -258,6 +259,7 @@ func (r *ReconcileObjectZone) createorUpdateCephZone(zone *cephv1.CephObjectZone
 	objContext.Realm = realmName
 	objContext.ZoneGroup = zone.Spec.ZoneGroup
 	objContext.Zone = zone.Name
+	objContext.RootPoolNamespace = rootPoolNamespace
 
 	err := r.createPoolsAndZone(objContext, zone)
 	if err != nil {
@@ -395,11 +397,28 @@ func (r *ReconcileObjectZone) getCephObjectZoneGroup(zone *cephv1.CephObjectZone
 	return zoneGroup.Spec.Realm, reconcile.Result{}, nil
 }
 
-func (r *ReconcileObjectZone) reconcileCephZoneGroup(zone *cephv1.CephObjectZone, realmName string) (reconcile.Result, error) {
+// getRootPoolNamespace resolves the RADOS namespace of the realm's root pool location (spec
+// rootPoolNamespaceStrategy on the CephObjectRealm) from the realm CR's published
+// status.rootPool. The realm CR is finalizer-gated for as long as the zone's zone group
+// exists, so a missing realm CR or an unpublished location is transient, or the result of a
+// forcibly removed finalizer, and the caller requeues rather than guessing.
+func (r *ReconcileObjectZone) getRootPoolNamespace(namespace, realmName string) (string, error) {
+	realm := &cephv1.CephObjectRealm{}
+	if err := r.client.Get(r.opManagerContext, types.NamespacedName{Name: realmName, Namespace: namespace}, realm); err != nil {
+		if kerrors.IsNotFound(err) {
+			return "", errors.Wrapf(err, "realm %q not found: cannot resolve the zone's root pool location", realmName)
+		}
+		return "", errors.Wrapf(err, "error getting CephObjectRealm %q", realmName)
+	}
+	return object.RealmRootPoolNamespace(realm)
+}
+
+func (r *ReconcileObjectZone) reconcileCephZoneGroup(zone *cephv1.CephObjectZone, realmName, rootPoolNamespace string) (reconcile.Result, error) {
 	nsName := opcontroller.NsName(zone.Namespace, zone.Name)
 	realmArg := fmt.Sprintf("--rgw-realm=%s", realmName)
 	zoneGroupArg := fmt.Sprintf("--rgw-zonegroup=%s", zone.Spec.ZoneGroup)
 	objContext := object.NewContext(r.context, r.clusterInfo, zone.Name)
+	objContext.RootPoolNamespace = rootPoolNamespace
 
 	_, err := object.RunAdminCommandNoMultisite(objContext, true, "zonegroup", "get", realmArg, zoneGroupArg)
 	if err != nil {
@@ -546,13 +565,14 @@ func decodePoolPrefixfromZone(data string) (string, error) {
 	return s[0], err
 }
 
-func (r *ReconcileObjectZone) deleteCephObjectZone(zone *cephv1.CephObjectZone, realmName string) (reconcile.Result, error) {
+func (r *ReconcileObjectZone) deleteCephObjectZone(zone *cephv1.CephObjectZone, realmName, rootPoolNamespace string) (reconcile.Result, error) {
 	nsName := opcontroller.NsName(zone.Namespace, zone.Name)
 	log.NamedDebug(nsName, logger, "deleting zone CR %q", zone.Name)
 	objContext := object.NewContext(r.context, r.clusterInfo, zone.Name)
 	objContext.Realm = realmName
 	objContext.ZoneGroup = zone.Spec.ZoneGroup
 	objContext.Zone = zone.Name
+	objContext.RootPoolNamespace = rootPoolNamespace
 	zonePresent, err := object.CheckIfZonePresentInZoneGroup(objContext)
 	if err != nil {
 		return reconcile.Result{}, err

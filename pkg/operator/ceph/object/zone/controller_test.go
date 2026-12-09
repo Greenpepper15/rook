@@ -322,13 +322,26 @@ func TestCephObjectZoneController(t *testing.T) {
 		TypeMeta: metav1.TypeMeta{
 			Kind: "CephObjectZoneGroup",
 		},
-		Spec: cephv1.ObjectZoneGroupSpec{},
+		Spec: cephv1.ObjectZoneGroupSpec{Realm: "realm-a"},
+	}
+
+	objectRealm := &cephv1.CephObjectRealm{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "realm-a",
+			Namespace: namespace,
+		},
+		TypeMeta: metav1.TypeMeta{
+			Kind: "CephObjectRealm",
+		},
+		// the realm controller has published the root pool location the zone resolves
+		Status: &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root"},
 	}
 
 	// Objects to track in the fake client.
 	object = []runtime.Object{
 		objectZone,
 		objectZoneGroup,
+		objectRealm,
 		cephCluster,
 	}
 
@@ -363,7 +376,7 @@ func TestCephObjectZoneController(t *testing.T) {
 	_, err = c.Clientset.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{})
 	assert.NoError(t, err)
 
-	s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectZoneGroup{}, &cephv1.CephObjectZoneGroupList{}, &cephv1.CephCluster{}, &cephv1.CephClusterList{}, &cephv1.CephObjectZone{}, &cephv1.CephObjectZoneList{})
+	s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectZoneGroup{}, &cephv1.CephObjectZoneGroupList{}, &cephv1.CephCluster{}, &cephv1.CephClusterList{}, &cephv1.CephObjectZone{}, &cephv1.CephObjectZoneList{}, &cephv1.CephObjectRealm{}, &cephv1.CephObjectRealmList{})
 
 	cl = fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(object...).Build()
 
@@ -462,5 +475,52 @@ func TestDeleteZonePoolsOmitsZoneJSONFromError(t *testing.T) {
 
 		require.Error(t, err)
 		assert.Contains(t, logBuf.String(), zoneGetOutput)
+	})
+}
+
+func TestZoneGetRootPoolNamespace(t *testing.T) {
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectRealm{}, &cephv1.CephObjectRealmList{})
+
+	newReconciler := func(objects ...runtime.Object) *ReconcileObjectZone {
+		return &ReconcileObjectZone{
+			client:           fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(objects...).Build(),
+			scheme:           s,
+			opManagerContext: t.Context(),
+		}
+	}
+
+	t.Run("missing realm CR is an error", func(t *testing.T) {
+		r := newReconciler()
+
+		_, err := r.getRootPoolNamespace("rook-ceph", "realm-a")
+
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+	})
+
+	t.Run("unpublished realm location is an error", func(t *testing.T) {
+		realm := &cephv1.CephObjectRealm{
+			ObjectMeta: metav1.ObjectMeta{Name: "realm-a", Namespace: "rook-ceph"},
+		}
+		r := newReconciler(realm)
+
+		_, err := r.getRootPoolNamespace("rook-ceph", "realm-a")
+
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "has not published its root pool location")
+	})
+
+	t.Run("published namespaced location resolves", func(t *testing.T) {
+		realm := &cephv1.CephObjectRealm{
+			ObjectMeta: metav1.ObjectMeta{Name: "realm-a", Namespace: "rook-ceph"},
+			Status:     &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root:realm-a"},
+		}
+		r := newReconciler(realm)
+
+		rootPoolNamespace, err := r.getRootPoolNamespace("rook-ceph", "realm-a")
+
+		assert.NoError(t, err)
+		assert.Equal(t, "realm-a", rootPoolNamespace)
 	})
 }

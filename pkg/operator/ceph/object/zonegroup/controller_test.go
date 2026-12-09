@@ -303,6 +303,8 @@ func TestCephObjectZoneGroupController(t *testing.T) {
 			Kind: "CephObjectRealm",
 		},
 		Spec: cephv1.ObjectRealmSpec{},
+		// the realm controller has published the root pool location the zone group resolves
+		Status: &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root"},
 	}
 
 	// Add ready status to the CephCluster
@@ -551,4 +553,106 @@ func TestCephObjectZoneGroupFinalizer(t *testing.T) {
 		require.NoError(t, r.client.Get(ctx, req.NamespacedName, got))
 		assert.Contains(t, got.Finalizers, finalizer)
 	})
+}
+
+// TestZoneGroupReconcileCarriesRootPoolNamespace verifies that the RADOS namespace from the
+// realm's published root pool location reaches every radosgw-admin call the zone group
+// reconcile makes.
+func TestZoneGroupReconcileCarriesRootPoolNamespace(t *testing.T) {
+	ctx := t.Context()
+
+	objectZoneGroup := &cephv1.CephObjectZoneGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			// pre-set so the reconcile does not return early after adding it
+			Finalizers: []string{"cephobjectzonegroup.ceph.rook.io"},
+		},
+		TypeMeta: metav1.TypeMeta{Kind: "CephObjectZoneGroup"},
+		Spec:     cephv1.ObjectZoneGroupSpec{Realm: realm},
+	}
+	objectRealm := &cephv1.CephObjectRealm{
+		ObjectMeta: metav1.ObjectMeta{Name: realm, Namespace: namespace},
+		TypeMeta:   metav1.TypeMeta{Kind: "CephObjectRealm"},
+		Status:     &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root:realm-a"},
+	}
+	cephCluster := &cephv1.CephCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: namespace, Namespace: namespace},
+		Status: cephv1.ClusterStatus{
+			Phase:      k8sutil.ReadyStatus,
+			CephStatus: &cephv1.CephStatus{Health: "HEALTH_OK"},
+		},
+	}
+
+	var captured [][]string
+	executor := &exectest.MockExecutor{
+		MockExecuteCommandWithOutput: func(command string, args ...string) (string, error) {
+			if args[0] == "status" {
+				return `{"fsid":"c47cac40-9bee-4d52-823b-ccd803ba5bfe","health":{"checks":{},"status":"HEALTH_OK"},"pgmap":{"num_pgs":100,"pgs_by_state":[{"state_name":"active+clean","count":100}]}}`, nil
+			}
+			return "", nil
+		},
+		MockExecuteCommandWithTimeout: func(timeout time.Duration, command string, args ...string) (string, error) {
+			captured = append(captured, args)
+			if args[0] == "realm" && args[1] == "get" {
+				return realmGetJSON, nil
+			}
+			if args[0] == "period" && args[1] == "get" {
+				return periodGetJSON, nil
+			}
+			if args[0] == "zonegroup" && args[1] == "get" {
+				return zoneGroupGetJSON, nil
+			}
+			return "", nil
+		},
+	}
+
+	c := &clusterd.Context{
+		Executor:      executor,
+		RookClientset: rookclient.NewSimpleClientset(),
+		Clientset:     test.New(t, 3),
+	}
+	secret := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "rook-ceph-mon", Namespace: namespace},
+		Data: map[string][]byte{
+			"fsid":         []byte(name),
+			"mon-secret":   []byte("monsecret"),
+			"admin-secret": []byte("adminsecret"),
+		},
+		Type: k8sutil.RookType,
+	}
+	_, err := c.Clientset.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectZoneGroup{}, &cephv1.CephObjectZoneGroupList{}, &cephv1.CephCluster{}, &cephv1.CephClusterList{}, &cephv1.CephObjectRealm{}, &cephv1.CephObjectRealmList{})
+	cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(objectZoneGroup, objectRealm, cephCluster).Build()
+
+	r := &ReconcileObjectZoneGroup{
+		client:           cl,
+		scheme:           s,
+		context:          c,
+		clusterInfo:      cephclient.AdminTestClusterInfo("rook"),
+		opManagerContext: ctx,
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}}
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.False(t, res.Requeue)
+
+	// every radosgw-admin topology call must carry the four root pool overrides pointing at
+	// the realm's published location
+	topologyCalls := 0
+	for _, args := range captured {
+		if args[0] != "realm" && args[0] != "period" && args[0] != "zonegroup" {
+			continue
+		}
+		topologyCalls++
+		assert.Contains(t, args, "--rgw-realm-root-pool=.rgw.root:realm-a", "args: %v", args)
+		assert.Contains(t, args, "--rgw-zonegroup-root-pool=.rgw.root:realm-a", "args: %v", args)
+		assert.Contains(t, args, "--rgw-zone-root-pool=.rgw.root:realm-a", "args: %v", args)
+		assert.Contains(t, args, "--rgw-period-root-pool=.rgw.root:realm-a", "args: %v", args)
+	}
+	assert.NotZero(t, topologyCalls)
 }
