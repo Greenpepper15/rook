@@ -13449,9 +13449,25 @@ spec:
                       pattern: ^https*://
                       type: string
                   type: object
+                rootPoolNamespaceStrategy:
+                  description: |-
+                    RootPoolNamespaceStrategy controls where the realm's RGW topology records (realm, zone
+                    group, zone, and period) are stored. When unset or empty, the records share the
+                    cluster-wide `.rgw.root` pool with every other realm. `RealmName` stores them in the
+                    RADOS namespace of `.rgw.root` named after the realm. The zone group, zone, and object
+                    store controllers of this realm follow the realm's resolved location, published in
+                    `status.rootPool`. The strategy applies only to newly created (or pulled) realms:
+                    existing topology records cannot be relocated, so the field is immutable.
+                  enum:
+                    - ""
+                    - RealmName
+                  type: string
+                  x-kubernetes-validations:
+                    - message: rootPoolNamespaceStrategy is immutable
+                      rule: self == oldSelf
               type: object
             status:
-              description: Status represents the status of an object
+              description: ObjectRealmStatus represents the status of a CephObjectRealm
               properties:
                 conditions:
                   items:
@@ -13480,6 +13496,13 @@ spec:
                   format: int64
                   type: integer
                 phase:
+                  type: string
+                rootPool:
+                  description: |-
+                    RootPool is the root pool location holding the realm's RGW topology records (realm,
+                    zone group, zone, and period), in the form `pool` or `pool:namespace`. It is
+                    `.rgw.root` when the records share the un-namespaced root pool. The location is fixed
+                    when the realm is first provisioned and never changes afterwards.
                   type: string
               type: object
               x-kubernetes-preserve-unknown-fields: true
@@ -15840,6 +15863,24 @@ spec:
                           type: boolean
                       type: object
                   type: object
+                rootPoolNamespaceStrategy:
+                  description: |-
+                    RootPoolNamespaceStrategy controls where the RGW topology records (realm, zone group,
+                    zone, and period) of this object store's realm are stored. When unset or empty, the
+                    records share the cluster-wide `.rgw.root` pool with every other realm. `RealmName`
+                    stores them in the RADOS namespace of `.rgw.root` named after the store's realm; in
+                    single-site, the realm is named after the store. The strategy applies only to newly
+                    created stores: existing topology records cannot be relocated, so the field is
+                    immutable. It may not be set on a store that joins a zone (`zone.name`); in multisite
+                    the CephObjectRealm carries the field. The resolved location is published in
+                    `status.rootPool`.
+                  enum:
+                    - ""
+                    - RealmName
+                  type: string
+                  x-kubernetes-validations:
+                    - message: rootPoolNamespaceStrategy is immutable
+                      rule: self == oldSelf
                 security:
                   description: Security represents security settings
                   nullable: true
@@ -16057,6 +16098,8 @@ spec:
               x-kubernetes-validations:
                 - message: defaultRealm must not be true when zone.name is set (multisite configuration)
                   rule: '!(has(self.defaultRealm) && self.defaultRealm == true && has(self.zone) && size(self.zone.name) > 0)'
+                - message: rootPoolNamespaceStrategy must not be set on a store that joins a zone; in multisite the CephObjectRealm carries the field
+                  rule: '!(has(self.rootPoolNamespaceStrategy) && self.rootPoolNamespaceStrategy != "" && has(self.zone) && size(self.zone.name) > 0)'
             status:
               description: ObjectStoreStatus represents the status of a Ceph Object Store resource
               properties:
@@ -16147,6 +16190,12 @@ spec:
                 replicas:
                   format: int32
                   type: integer
+                rootPool:
+                  description: |-
+                    RootPool is the root pool location holding the RGW topology records of the object
+                    store's realm, in the form `pool` or `pool:namespace`. It is `.rgw.root` when the
+                    records share the un-namespaced root pool.
+                  type: string
                 selector:
                   type: string
               type: object

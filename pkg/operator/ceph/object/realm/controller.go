@@ -394,7 +394,7 @@ func (r *ReconcileObjectRealm) updateStatus(observedGeneration int64, name types
 		return
 	}
 	if objectRealm.Status == nil {
-		objectRealm.Status = &cephv1.Status{}
+		objectRealm.Status = &cephv1.ObjectRealmStatus{}
 	}
 
 	objectRealm.Status.Phase = status

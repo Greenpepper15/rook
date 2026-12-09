@@ -1811,6 +1811,24 @@ bool
 <p>Set this realm as the default in Ceph. Only one realm should be default.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>rootPoolNamespaceStrategy</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>RootPoolNamespaceStrategy controls where the realm&rsquo;s RGW topology records (realm, zone
+group, zone, and period) are stored. When unset or empty, the records share the
+cluster-wide <code>.rgw.root</code> pool with every other realm. <code>RealmName</code> stores them in the
+RADOS namespace of <code>.rgw.root</code> named after the realm. The zone group, zone, and object
+store controllers of this realm follow the realm&rsquo;s resolved location, published in
+<code>status.rootPool</code>. The strategy applies only to newly created (or pulled) realms:
+existing topology records cannot be relocated, so the field is immutable.</p>
+</td>
+</tr>
 </table>
 </td>
 </tr>
@@ -1818,8 +1836,8 @@ bool
 <td>
 <code>status</code><br/>
 <em>
-<a href="#ceph.rook.io/v1.Status">
-Status
+<a href="#ceph.rook.io/v1.ObjectRealmStatus">
+ObjectRealmStatus
 </a>
 </em>
 </td>
@@ -2070,6 +2088,26 @@ bool
 Do not set this true on more than one CephObjectStore.
 This may not be set when zone is also specified; in this case, the realm
 referenced by the zone&rsquo;s zonegroup should configure defaulting behavior.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>rootPoolNamespaceStrategy</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>RootPoolNamespaceStrategy controls where the RGW topology records (realm, zone group,
+zone, and period) of this object store&rsquo;s realm are stored. When unset or empty, the
+records share the cluster-wide <code>.rgw.root</code> pool with every other realm. <code>RealmName</code>
+stores them in the RADOS namespace of <code>.rgw.root</code> named after the store&rsquo;s realm; in
+single-site, the realm is named after the store. The strategy applies only to newly
+created stores: existing topology records cannot be relocated, so the field is
+immutable. It may not be set on a store that joins a zone (<code>zone.name</code>); in multisite
+the CephObjectRealm carries the field. The resolved location is published in
+<code>status.rootPool</code>.</p>
 </td>
 </tr>
 </table>
@@ -6688,7 +6726,7 @@ The default is not set.</p>
 <h3 id="ceph.rook.io/v1.Condition">Condition
 </h3>
 <p>
-(<em>Appears on:</em><a href="#ceph.rook.io/v1.CephBlockPoolRadosNamespaceStatus">CephBlockPoolRadosNamespaceStatus</a>, <a href="#ceph.rook.io/v1.CephBlockPoolStatus">CephBlockPoolStatus</a>, <a href="#ceph.rook.io/v1.CephFilesystemStatus">CephFilesystemStatus</a>, <a href="#ceph.rook.io/v1.ClusterStatus">ClusterStatus</a>, <a href="#ceph.rook.io/v1.ObjectStoreStatus">ObjectStoreStatus</a>, <a href="#ceph.rook.io/v1.Status">Status</a>)
+(<em>Appears on:</em><a href="#ceph.rook.io/v1.CephBlockPoolRadosNamespaceStatus">CephBlockPoolRadosNamespaceStatus</a>, <a href="#ceph.rook.io/v1.CephBlockPoolStatus">CephBlockPoolStatus</a>, <a href="#ceph.rook.io/v1.CephFilesystemStatus">CephFilesystemStatus</a>, <a href="#ceph.rook.io/v1.ClusterStatus">ClusterStatus</a>, <a href="#ceph.rook.io/v1.ObjectRealmStatus">ObjectRealmStatus</a>, <a href="#ceph.rook.io/v1.ObjectStoreStatus">ObjectStoreStatus</a>, <a href="#ceph.rook.io/v1.Status">Status</a>)
 </p>
 <div>
 <p>Condition represents a status condition on any Rook-Ceph Custom Resource.</p>
@@ -12446,6 +12484,92 @@ bool
 <p>Set this realm as the default in Ceph. Only one realm should be default.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>rootPoolNamespaceStrategy</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>RootPoolNamespaceStrategy controls where the realm&rsquo;s RGW topology records (realm, zone
+group, zone, and period) are stored. When unset or empty, the records share the
+cluster-wide <code>.rgw.root</code> pool with every other realm. <code>RealmName</code> stores them in the
+RADOS namespace of <code>.rgw.root</code> named after the realm. The zone group, zone, and object
+store controllers of this realm follow the realm&rsquo;s resolved location, published in
+<code>status.rootPool</code>. The strategy applies only to newly created (or pulled) realms:
+existing topology records cannot be relocated, so the field is immutable.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="ceph.rook.io/v1.ObjectRealmStatus">ObjectRealmStatus
+</h3>
+<p>
+(<em>Appears on:</em><a href="#ceph.rook.io/v1.CephObjectRealm">CephObjectRealm</a>)
+</p>
+<div>
+<p>ObjectRealmStatus represents the status of a CephObjectRealm</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>phase</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+</td>
+</tr>
+<tr>
+<td>
+<code>rootPool</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>RootPool is the root pool location holding the realm&rsquo;s RGW topology records (realm,
+zone group, zone, and period), in the form <code>pool</code> or <code>pool:namespace</code>. It is
+<code>.rgw.root</code> when the records share the un-namespaced root pool. The location is fixed
+when the realm is first provisioned and never changes afterwards.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>observedGeneration</code><br/>
+<em>
+int64
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ObservedGeneration is the latest generation observed by the controller.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>conditions</code><br/>
+<em>
+<a href="#ceph.rook.io/v1.Condition">
+[]Condition
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="ceph.rook.io/v1.ObjectSharedPoolsSpec">ObjectSharedPoolsSpec
@@ -13043,6 +13167,26 @@ This may not be set when zone is also specified; in this case, the realm
 referenced by the zone&rsquo;s zonegroup should configure defaulting behavior.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>rootPoolNamespaceStrategy</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>RootPoolNamespaceStrategy controls where the RGW topology records (realm, zone group,
+zone, and period) of this object store&rsquo;s realm are stored. When unset or empty, the
+records share the cluster-wide <code>.rgw.root</code> pool with every other realm. <code>RealmName</code>
+stores them in the RADOS namespace of <code>.rgw.root</code> named after the store&rsquo;s realm; in
+single-site, the realm is named after the store. The strategy applies only to newly
+created stores: existing topology records cannot be relocated, so the field is
+immutable. It may not be set on a store that joins a zone (<code>zone.name</code>); in multisite
+the CephObjectRealm carries the field. The resolved location is published in
+<code>status.rootPool</code>.</p>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="ceph.rook.io/v1.ObjectStoreStatus">ObjectStoreStatus
@@ -13129,6 +13273,20 @@ map[string]string
 </td>
 <td>
 <em>(Optional)</em>
+</td>
+</tr>
+<tr>
+<td>
+<code>rootPool</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>RootPool is the root pool location holding the RGW topology records of the object
+store&rsquo;s realm, in the form <code>pool</code> or <code>pool:namespace</code>. It is <code>.rgw.root</code> when the
+records share the un-namespaced root pool.</p>
 </td>
 </tr>
 <tr>
@@ -16273,7 +16431,7 @@ int
 <h3 id="ceph.rook.io/v1.Status">Status
 </h3>
 <p>
-(<em>Appears on:</em><a href="#ceph.rook.io/v1.CephBucketNotification">CephBucketNotification</a>, <a href="#ceph.rook.io/v1.CephObjectRealm">CephObjectRealm</a>, <a href="#ceph.rook.io/v1.CephObjectZone">CephObjectZone</a>, <a href="#ceph.rook.io/v1.CephObjectZoneGroup">CephObjectZoneGroup</a>, <a href="#ceph.rook.io/v1.FileMirrorStatus">FileMirrorStatus</a>, <a href="#ceph.rook.io/v1.NFSStatus">NFSStatus</a>, <a href="#ceph.rook.io/v1.NVMeOFGatewayStatus">NVMeOFGatewayStatus</a>, <a href="#ceph.rook.io/v1.RBDMirrorStatus">RBDMirrorStatus</a>)
+(<em>Appears on:</em><a href="#ceph.rook.io/v1.CephBucketNotification">CephBucketNotification</a>, <a href="#ceph.rook.io/v1.CephObjectZone">CephObjectZone</a>, <a href="#ceph.rook.io/v1.CephObjectZoneGroup">CephObjectZoneGroup</a>, <a href="#ceph.rook.io/v1.FileMirrorStatus">FileMirrorStatus</a>, <a href="#ceph.rook.io/v1.NFSStatus">NFSStatus</a>, <a href="#ceph.rook.io/v1.NVMeOFGatewayStatus">NVMeOFGatewayStatus</a>, <a href="#ceph.rook.io/v1.RBDMirrorStatus">RBDMirrorStatus</a>)
 </p>
 <div>
 <p>Status represents the status of an object</p>

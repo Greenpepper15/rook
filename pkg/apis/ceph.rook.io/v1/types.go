@@ -1973,8 +1973,14 @@ type CephObjectStoreList struct {
 	Items           []CephObjectStore `json:"items"`
 }
 
+// RootPoolNamespaceStrategyRealmName stores a realm's RGW topology records (realm, zone group,
+// zone, and period) in the RADOS namespace of the `.rgw.root` pool named after the realm,
+// instead of the shared un-namespaced `.rgw.root`.
+const RootPoolNamespaceStrategyRealmName = "RealmName"
+
 // ObjectStoreSpec represents the spec of a CephObjectStore
 // +kubebuilder:validation:XValidation:rule="!(has(self.defaultRealm) && self.defaultRealm == true && has(self.zone) && size(self.zone.name) > 0)",message="defaultRealm must not be true when zone.name is set (multisite configuration)"
+// +kubebuilder:validation:XValidation:rule=`!(has(self.rootPoolNamespaceStrategy) && self.rootPoolNamespaceStrategy != "" && has(self.zone) && size(self.zone.name) > 0)`,message="rootPoolNamespaceStrategy must not be set on a store that joins a zone; in multisite the CephObjectRealm carries the field"
 type ObjectStoreSpec struct {
 	// The metadata pool settings
 	// +optional
@@ -2045,6 +2051,20 @@ type ObjectStoreSpec struct {
 	// referenced by the zone's zonegroup should configure defaulting behavior.
 	// +optional
 	DefaultRealm bool `json:"defaultRealm,omitempty"`
+
+	// RootPoolNamespaceStrategy controls where the RGW topology records (realm, zone group,
+	// zone, and period) of this object store's realm are stored. When unset or empty, the
+	// records share the cluster-wide `.rgw.root` pool with every other realm. `RealmName`
+	// stores them in the RADOS namespace of `.rgw.root` named after the store's realm; in
+	// single-site, the realm is named after the store. The strategy applies only to newly
+	// created stores: existing topology records cannot be relocated, so the field is
+	// immutable. It may not be set on a store that joins a zone (`zone.name`); in multisite
+	// the CephObjectRealm carries the field. The resolved location is published in
+	// `status.rootPool`.
+	// +kubebuilder:validation:Enum="";RealmName
+	// +kubebuilder:validation:XValidation:message="rootPoolNamespaceStrategy is immutable",rule="self == oldSelf"
+	// +optional
+	RootPoolNamespaceStrategy string `json:"rootPoolNamespaceStrategy,omitempty"`
 }
 
 // ObjectSharedPoolsSpec represents object store pool info when configuring RADOS namespaces in existing pools.
@@ -2429,9 +2449,14 @@ type ObjectStoreStatus struct {
 	Endpoints ObjectEndpoints `json:"endpoints"`
 	// +optional
 	// +nullable
-	Info       map[string]string `json:"info,omitempty"`
-	Cephx      LocalCephxStatus  `json:"cephx,omitempty"`
-	Conditions []Condition       `json:"conditions,omitempty"`
+	Info map[string]string `json:"info,omitempty"`
+	// RootPool is the root pool location holding the RGW topology records of the object
+	// store's realm, in the form `pool` or `pool:namespace`. It is `.rgw.root` when the
+	// records share the un-namespaced root pool.
+	// +optional
+	RootPool   string           `json:"rootPool,omitempty"`
+	Cephx      LocalCephxStatus `json:"cephx,omitempty"`
+	Conditions []Condition      `json:"conditions,omitempty"`
 	// ObservedGeneration is the latest generation observed by the controller.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
@@ -2787,7 +2812,7 @@ type CephObjectRealm struct {
 	Spec ObjectRealmSpec `json:"spec,omitempty"`
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +optional
-	Status *Status `json:"status,omitempty"`
+	Status *ObjectRealmStatus `json:"status,omitempty"`
 }
 
 // CephObjectRealmList represents a list Ceph Object Store Gateway Realms
@@ -2805,6 +2830,34 @@ type ObjectRealmSpec struct {
 	// Set this realm as the default in Ceph. Only one realm should be default.
 	// +optional
 	DefaultRealm bool `json:"defaultRealm,omitempty"`
+
+	// RootPoolNamespaceStrategy controls where the realm's RGW topology records (realm, zone
+	// group, zone, and period) are stored. When unset or empty, the records share the
+	// cluster-wide `.rgw.root` pool with every other realm. `RealmName` stores them in the
+	// RADOS namespace of `.rgw.root` named after the realm. The zone group, zone, and object
+	// store controllers of this realm follow the realm's resolved location, published in
+	// `status.rootPool`. The strategy applies only to newly created (or pulled) realms:
+	// existing topology records cannot be relocated, so the field is immutable.
+	// +kubebuilder:validation:Enum="";RealmName
+	// +kubebuilder:validation:XValidation:message="rootPoolNamespaceStrategy is immutable",rule="self == oldSelf"
+	// +optional
+	RootPoolNamespaceStrategy string `json:"rootPoolNamespaceStrategy,omitempty"`
+}
+
+// ObjectRealmStatus represents the status of a CephObjectRealm
+type ObjectRealmStatus struct {
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// RootPool is the root pool location holding the realm's RGW topology records (realm,
+	// zone group, zone, and period), in the form `pool` or `pool:namespace`. It is
+	// `.rgw.root` when the records share the un-namespaced root pool. The location is fixed
+	// when the realm is first provisioned and never changes afterwards.
+	// +optional
+	RootPool string `json:"rootPool,omitempty"`
+	// ObservedGeneration is the latest generation observed by the controller.
+	// +optional
+	ObservedGeneration int64       `json:"observedGeneration,omitempty"`
+	Conditions         []Condition `json:"conditions,omitempty"`
 }
 
 // PullSpec represents the pulling specification of a Ceph Object Storage Gateway Realm

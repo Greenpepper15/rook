@@ -228,7 +228,7 @@ func (z *CephObjectZone) GetStatusConditions() *[]Condition {
 
 func (r *CephObjectRealm) GetStatusConditions() *[]Condition {
 	if r.Status == nil {
-		r.Status = &Status{}
+		r.Status = &ObjectRealmStatus{}
 	}
 	return &r.Status.Conditions
 }
