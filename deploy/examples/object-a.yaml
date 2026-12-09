@@ -18,6 +18,10 @@ spec:
   sharedPools:
     metadataPoolName: rgw-meta-pool
     dataPoolName: rgw-data-pool
+  # Store this object store's RGW topology records (realm/zonegroup/zone/period) in the RADOS
+  # namespace of .rgw.root named after the store's realm, instead of sharing the un-namespaced
+  # .rgw.root with all object stores. Immutable, and only applies to newly created object stores.
+  # rootPoolNamespaceStrategy: RealmName
   # The gateway service configuration
   gateway:
     # A reference to the secret in the rook namespace where the ssl certificate is stored

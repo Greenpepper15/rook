@@ -56,6 +56,12 @@ When a non-master zone or non-master zone group is created, the zone group or zo
 
 The zone will create the pools for the object-store(s) that are in the zone to use.
 
+When the realm's topology records (realm, zone group, zone, and period) should not share the cluster-wide
+`.rgw.root` pool with other realms, set `rootPoolNamespaceStrategy: RealmName` on the CephObjectRealm. The zone
+group, zone, and object store controllers for that realm follow the realm's resolved location, published in the
+realm's `status.rootPool`. The field is immutable and only applies to newly created (or pulled) realms. See
+[Namespacing the RGW topology pool](object-storage.md#namespacing-the-rgw-topology-pool) for details.
+
 When a realm or zone group CR is deleted the underlying ceph realm/zone group is not deleted. See the "Multisite Cleanup" section for more information.
 
 For more information on the multisite CRDs, see the related CRDs:

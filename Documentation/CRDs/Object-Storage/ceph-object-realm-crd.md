@@ -32,5 +32,13 @@ spec:
 * `pull`: This optional section is for the pulling the realm for another ceph cluster.
     * `endpoint`: The endpoint in the realm from another ceph cluster you want to pull from. This endpoint must be in the master zone of the master zone group of the realm.
 * `defaultRealm`: When set to true, Rook will mark the CephObjectStore's realm as the default realm in the Ceph cluster. Only one realm can be marked default. Ceph does not allow default to be unassigned after it is assigned; a different realm can be marked default instead.
+* `rootPoolNamespaceStrategy`: Controls where the realm's RGW topology records (realm, zone group, zone, and period)
+    are stored. When unset, the records share the cluster-wide `.rgw.root` pool with every other realm. `RealmName`
+    stores them in the RADOS namespace of `.rgw.root` named after the realm; the zone group, zone, and object store
+    controllers for this realm follow the realm's resolved location, published in the realm's `status.rootPool`.
+    The field is immutable and only applies to newly created (or pulled) realms: existing RGW topology cannot be
+    relocated.
+    See [Namespacing the RGW topology pool](../../Storage-Configuration/Object-Storage-RGW/object-storage.md#namespacing-the-rgw-topology-pool)
+    for details and operational notes.
 
 When deleting a CephObjectRealm, deletion will be blocked until all `CephObjectZoneGroups` belonging to the realm are removed.

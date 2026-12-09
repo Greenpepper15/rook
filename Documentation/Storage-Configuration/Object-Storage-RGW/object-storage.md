@@ -194,6 +194,66 @@ To consume the object store, continue below in the section to [Create a bucket](
 Modify the default example object store name from `my-store` to the alternate name of the object store
 such as `store-a` in this example.
 
+#### Namespacing the RGW topology pool
+
+Even with shared pools, every object store in the Ceph cluster keeps its RGW topology records
+(realm, zone group, zone, and period) together in the single, un-namespaced `.rgw.root` pool.
+Setting `rootPoolNamespaceStrategy: RealmName` stores a new object store's topology records in the
+RADOS namespace of `.rgw.root` named after the store's realm instead. Combined with `sharedPools`,
+the store's entire RADOS footprint (data, metadata, and topology) then lives under its own RADOS
+namespaces, which is the layout namespace-scoped cephx capabilities require:
+
+```yaml
+spec:
+  sharedPools:
+    metadataPoolName: rgw-meta-pool
+    dataPoolName: rgw-data-pool
+  rootPoolNamespaceStrategy: RealmName
+```
+
+`rootPoolNamespaceStrategy` does not require `sharedPools`. Rook passes the resolved location to
+the RGW daemons and to all of its own `radosgw-admin` calls automatically, and publishes it in the
+store's and realm's `status.rootPool` (`.rgw.root` or `.rgw.root:<realm>`). The field is immutable
+and applies only to newly created stores and realms: existing RGW topology cannot be relocated.
+Deleting a CR and re-creating it with the other setting does not migrate anything; it provisions at
+the new location and leaves the old records orphaned. For multisite setups, set
+`rootPoolNamespaceStrategy` on the [CephObjectRealm](../../CRDs/Object-Storage/ceph-object-realm-crd.md)
+instead; the zone group, zone, and object store controllers follow the realm's resolved location.
+
+Operational notes:
+
+* `radosgw-admin` run out-of-band (e.g. from the toolbox) does not see a namespaced realm's
+  topology (`radosgw-admin realm list` will not show its realm) unless the root pool overrides are
+  passed explicitly, for example:
+
+    ```console
+    radosgw-admin \
+      --rgw-realm-root-pool=.rgw.root:store-a \
+      --rgw-zonegroup-root-pool=.rgw.root:store-a \
+      --rgw-zone-root-pool=.rgw.root:store-a \
+      --rgw-period-root-pool=.rgw.root:store-a \
+      realm get --rgw-realm=store-a
+    ```
+
+* The Ceph mgr dashboard's multisite management resolves the default `.rgw.root` and cannot see or
+  manage namespaced realms. Dashboard screens and Rook features based on the RGW admin ops API are
+  unaffected.
+* Apply the updated CRDs before the operator upgrade (the standard Rook upgrade order), and do not
+  create stores or realms with `rootPoolNamespaceStrategy` until the operator rollout has
+  completed: the Kubernetes API server silently drops fields unknown to the installed CRD schema.
+  Operator downgrade below the release that introduced the field is not supported.
+* In multisite disaster recovery, the root pool location is cluster-local: `realm pull` and
+  replication carry no pool location, so peered clusters may resolve different locations. Setting
+  `rootPoolNamespaceStrategy` uniformly across clusters is still recommended; each cluster's
+  resolved location is surfaced in its own realm and store statuses.
+* When the last object store is deleted (with `preservePoolsOnDelete: false`), Rook deletes the
+  `.rgw.root` pool only after verifying that no RADOS namespace of the pool still holds a realm, so
+  a store sharing `.rgw.root` can never remove the topology of realms namespaced into it (and vice
+  versa).
+* `rootPoolNamespaceStrategy` has no effect on external object stores
+  (`spec.gateway.externalRgwEndpoints`): Rook runs no RGW daemon and issues no `radosgw-admin`
+  commands for them, so the external gateway's own configuration controls its root pool.
+
 ### Create Local Object Store(s) with pool placements
 
 !!! attention
