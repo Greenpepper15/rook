@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -307,6 +308,19 @@ func (r *ReconcileCephObjectStore) reconcile(request reconcile.Request) (reconci
 		return reconcile.Result{}, *cephObjectStore, nil
 	}
 
+	// Single-site stores own rootPoolNamespaceStrategy: resolve the root pool location and
+	// run the location agreement check before the first generic status write (the first
+	// status write must already publish status.rootPool) and before any radosgw-admin call.
+	// Multisite stores follow the realm CR's published location instead, external stores
+	// provision no topology records, and the deletion path runs the check separately below,
+	// after the CephCluster-gone handling, so a torn-down cluster cannot wedge on it.
+	if cephObjectStore.GetDeletionTimestamp().IsZero() && !cephObjectStore.Spec.IsExternal() && !cephObjectStore.Spec.IsMultisite() {
+		if err := r.reconcileRootPoolLocation(cephObjectStore, request.NamespacedName); err != nil {
+			result, err := r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, request.NamespacedName, "failed to resolve the object store's root pool location", err)
+			return result, *cephObjectStore, err
+		}
+	}
+
 	// The CR was just created, initializing status fields
 	if cephObjectStore.Status == nil {
 		// The store is not available so let's not build the status Info yet
@@ -378,9 +392,28 @@ func (r *ReconcileCephObjectStore) reconcile(request reconcile.Request) (reconci
 		if err != nil {
 			return reconcile.Result{}, *cephObjectStore, errors.Wrapf(err, "failed to get latest CephObjectStore %q", request.NamespacedName.String())
 		}
+
+		// The location agreement check also gates deletion: single-site teardown resolves the
+		// root pool location from the store's own spec, so a spec that disagrees with the
+		// published location must be reverted before any Ceph-side cleanup runs.
+		if !cephObjectStore.Spec.IsExternal() && !cephObjectStore.Spec.IsMultisite() {
+			if err := r.reconcileRootPoolLocation(cephObjectStore, request.NamespacedName); err != nil {
+				return reconcile.Result{}, *cephObjectStore, errors.Wrap(err, "failed to resolve the object store's root pool location for deletion")
+			}
+		}
 		objCtx, err := NewMultisiteContext(r.context, r.clusterInfo, cephObjectStore)
-		if err != nil && !kerrors.IsNotFound(err) {
-			return reconcile.Result{}, *cephObjectStore, errors.Wrapf(err, "failed to get object context")
+		if err != nil {
+			if cephObjectStore.Spec.IsMultisite() {
+				// The zone, zone group, and realm CRs are finalizer-gated while this store
+				// exists, so a missing CR or an unpublished realm root pool location here is
+				// transient, or the result of a forcibly removed finalizer. Without them the
+				// store's root pool location cannot be resolved, so the deletion blocks
+				// instead of guessing where the store's records are.
+				return opcontroller.WaitForRequeueIfFinalizerBlocked, *cephObjectStore, errors.Wrapf(err, "cannot resolve the multisite configuration to delete object store %q", request.NamespacedName.String())
+			}
+			if !kerrors.IsNotFound(err) {
+				return reconcile.Result{}, *cephObjectStore, errors.Wrapf(err, "failed to get object context")
+			}
 		}
 
 		// Check dependents only if we have a working multisite context.
@@ -547,6 +580,10 @@ func (r *ReconcileCephObjectStore) reconcileCreateObjectStore(cephObjectStore *c
 	if cephObjectStore.Spec.IsExternal() {
 		log.NamedInfo(namespacedName, logger, "reconciling external object store")
 
+		if cephObjectStore.Spec.RootPoolNamespaceStrategy != "" {
+			log.NamedWarning(namespacedName, logger, "rootPoolNamespaceStrategy has no effect on an external object store: Rook runs no RGW for it and provisions no topology records")
+		}
+
 		// Before v1.11, Rook created a Service and custom Endpoints that routed to external RGW
 		// endpoints. This causes problems if the external endpoint has TLS certificates that block
 		// connections to other endpoints. This also makes it impossible to create an external mode
@@ -618,6 +655,13 @@ func (r *ReconcileCephObjectStore) reconcileCreateObjectStore(cephObjectStore *c
 		objContext.Zone = zoneName
 		log.NamedDebug(namespacedName, logger, "realm is %q, zone group is %q, zone is %q", objContext.Realm, objContext.ZoneGroup, objContext.Zone)
 
+		// Publish the resolved root pool location. For a multisite store this is the realm's
+		// published location, resolved through the CR reference chain by NewMultisiteContext;
+		// for a single-site store it restates the owner check in reconcile().
+		if err := r.publishRootPoolLocation(namespacedName, rootPoolLocation(objContext.RootPoolNamespace)); err != nil {
+			return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, namespacedName, "failed to publish the object store's root pool location", err)
+		}
+
 		// RECONCILE SERVICE
 		log.NamedDebug(namespacedName, logger, "reconciling object store service")
 		err = cfg.reconcileService(cephObjectStore)
@@ -677,6 +721,73 @@ func (r *ReconcileCephObjectStore) reconcileCreateObjectStore(cephObjectStore *c
 	}
 
 	return reconcile.Result{}, nil
+}
+
+// reconcileRootPoolLocation resolves a single-site store's root pool location from its spec,
+// publishes it in status.rootPool before the store's first generic status write, and runs the
+// location agreement check: a spec whose derived location no longer matches the published one
+// is refused, because topology records cannot be relocated (the CRD immutability rule cannot
+// catch an edit that adds or removes the field). Multisite stores follow the realm CR's
+// published location instead, and external stores provision no topology records.
+func (r *ReconcileCephObjectStore) reconcileRootPoolLocation(cephObjectStore *cephv1.CephObjectStore, nsName types.NamespacedName) error {
+	desired, err := DeriveRootPoolLocation(cephObjectStore.Spec.RootPoolNamespaceStrategy, cephObjectStore.Name)
+	if err != nil {
+		return err
+	}
+
+	published := ""
+	if cephObjectStore.Status != nil {
+		published = cephObjectStore.Status.RootPool
+		if published == "" {
+			// the CR has a status but no published location: an operator release that
+			// predates rootPoolNamespaceStrategy provisioned this store, and such a store's
+			// realm lives at the shared root pool
+			published = SharedRootPoolLocation()
+		}
+	} else {
+		// the CR is new: publish the location derived from the spec before any other status
+		// write and before any topology record is written
+		published = desired
+	}
+
+	currentlyPublished := ""
+	if cephObjectStore.Status != nil {
+		currentlyPublished = cephObjectStore.Status.RootPool
+	}
+	if currentlyPublished != published {
+		if err := r.publishRootPoolLocation(nsName, published); err != nil {
+			return errors.Wrapf(err, "failed to publish the store's root pool location %q", published)
+		}
+	}
+
+	if published != desired {
+		return errors.Errorf("the object store's topology records live at root pool location %q (status.rootPool) but the spec derives %q: topology records cannot be relocated; revert the rootPoolNamespaceStrategy change", published, desired)
+	}
+	return nil
+}
+
+// publishRootPoolLocation records the resolved root pool location in the store's
+// status.rootPool without touching any other status field, so it can run before the generic
+// status initialization and during deletion. It deliberately leaves the caller's in-memory
+// object untouched: the reconcile's status-initialization branch keys off a nil status.
+func (r *ReconcileCephObjectStore) publishRootPoolLocation(nsName types.NamespacedName, location string) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		store := &cephv1.CephObjectStore{}
+		if err := r.client.Get(r.opManagerContext, nsName, store); err != nil {
+			if kerrors.IsNotFound(err) {
+				return nil
+			}
+			return errors.Wrapf(err, "failed to get object store %q to publish its root pool location", nsName.String())
+		}
+		if store.Status == nil {
+			store.Status = &cephv1.ObjectStoreStatus{}
+		}
+		if store.Status.RootPool == location {
+			return nil
+		}
+		store.Status.RootPool = location
+		return reporting.UpdateStatus(r.client, store)
+	})
 }
 
 func (r *ReconcileCephObjectStore) retrieveMultisiteZone(store *cephv1.CephObjectStore, zoneGroupName string, realmName string) (reconcile.Result, error) {

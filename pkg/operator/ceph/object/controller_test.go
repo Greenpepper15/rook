@@ -1831,3 +1831,70 @@ func TestKeyRotation(t *testing.T) {
 		assert.Contains(t, secret.StringData["keyring"], "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC==")
 	})
 }
+
+func TestReconcileStoreRootPoolLocation(t *testing.T) {
+	ctx := context.TODO()
+	nsName := types.NamespacedName{Name: "my-store", Namespace: "rook-ceph"}
+
+	newStore := func() *cephv1.CephObjectStore {
+		return &cephv1.CephObjectStore{
+			ObjectMeta: metav1.ObjectMeta{Name: nsName.Name, Namespace: nsName.Namespace},
+			TypeMeta:   metav1.TypeMeta{Kind: "CephObjectStore"},
+		}
+	}
+	newTestReconciler := func(store *cephv1.CephObjectStore) *ReconcileCephObjectStore {
+		s := scheme.Scheme
+		s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectStore{})
+		cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(store).Build()
+		return &ReconcileCephObjectStore{client: cl, scheme: s, opManagerContext: ctx}
+	}
+	getStore := func(t *testing.T, r *ReconcileCephObjectStore) *cephv1.CephObjectStore {
+		t.Helper()
+		updated := &cephv1.CephObjectStore{}
+		require.NoError(t, r.client.Get(ctx, nsName, updated))
+		return updated
+	}
+
+	t.Run("a new namespaced store publishes the derived location", func(t *testing.T) {
+		store := newStore()
+		store.Spec.RootPoolNamespaceStrategy = cephv1.RootPoolNamespaceStrategyRealmName
+		r := newTestReconciler(store)
+		require.NoError(t, r.reconcileRootPoolLocation(store, nsName))
+		updated := getStore(t, r)
+		require.NotNil(t, updated.Status)
+		assert.Equal(t, ".rgw.root:my-store", updated.Status.RootPool)
+	})
+
+	t.Run("a new shared store publishes the shared location", func(t *testing.T) {
+		store := newStore()
+		r := newTestReconciler(store)
+		require.NoError(t, r.reconcileRootPoolLocation(store, nsName))
+		assert.Equal(t, ".rgw.root", getStore(t, r).Status.RootPool)
+	})
+
+	t.Run("a store provisioned before the field existed is pinned to the shared location", func(t *testing.T) {
+		store := newStore()
+		store.Status = &cephv1.ObjectStoreStatus{Phase: cephv1.ConditionReady}
+		r := newTestReconciler(store)
+		require.NoError(t, r.reconcileRootPoolLocation(store, nsName))
+		assert.Equal(t, ".rgw.root", getStore(t, r).Status.RootPool)
+	})
+
+	t.Run("a spec that disagrees with the published location is refused", func(t *testing.T) {
+		store := newStore()
+		store.Spec.RootPoolNamespaceStrategy = cephv1.RootPoolNamespaceStrategyRealmName
+		store.Status = &cephv1.ObjectStoreStatus{Phase: cephv1.ConditionReady, RootPool: ".rgw.root"}
+		r := newTestReconciler(store)
+		err := r.reconcileRootPoolLocation(store, nsName)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot be relocated")
+		assert.Equal(t, ".rgw.root", getStore(t, r).Status.RootPool)
+	})
+
+	t.Run("an unknown strategy is refused", func(t *testing.T) {
+		store := newStore()
+		store.Spec.RootPoolNamespaceStrategy = "MetaPool"
+		r := newTestReconciler(store)
+		assert.Error(t, r.reconcileRootPoolLocation(store, nsName))
+	})
+}

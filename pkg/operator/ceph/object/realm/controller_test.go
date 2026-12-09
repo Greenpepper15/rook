@@ -21,6 +21,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,6 +44,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/events"
+	kexec "k8s.io/client-go/util/exec"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -193,7 +195,7 @@ func TestPullCephRealm(t *testing.T) {
 	assert.NoError(t, err)
 
 	objectRealm.Spec.Pull.Endpoint = "http://10.2.1.164:80"
-	res, err := r.pullCephRealm(objectRealm)
+	res, err := r.pullCephRealm(objectRealm, "")
 	assert.NoError(t, err)
 	assert.False(t, res.Requeue)
 }
@@ -209,7 +211,7 @@ func TestCreateRealmKeys(t *testing.T) {
 func TestCreateCephRealm(t *testing.T) {
 	r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
 
-	res, err := r.createCephRealm(objectRealm)
+	res, err := r.createCephRealm(objectRealm, "")
 	assert.NoError(t, err)
 	assert.False(t, res.Requeue)
 }
@@ -544,4 +546,108 @@ func TestCephObjectRealmFinalizer(t *testing.T) {
 		require.NoError(t, r.client.Get(ctx, req.NamespacedName, got))
 		assert.Contains(t, got.Finalizers, finalizer)
 	})
+}
+
+func TestReconcileRootPoolLocation(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("a new namespaced realm publishes the derived location", func(t *testing.T) {
+		r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
+		objectRealm.Spec.RootPoolNamespaceStrategy = cephv1.RootPoolNamespaceStrategyRealmName
+		require.NoError(t, r.client.Update(ctx, objectRealm))
+
+		ns, err := r.reconcileRootPoolLocation(objectRealm)
+		assert.NoError(t, err)
+		assert.Equal(t, name, ns)
+
+		updated := &cephv1.CephObjectRealm{}
+		require.NoError(t, r.client.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, updated))
+		require.NotNil(t, updated.Status)
+		assert.Equal(t, ".rgw.root:"+name, updated.Status.RootPool)
+	})
+
+	t.Run("a new shared realm publishes the shared location", func(t *testing.T) {
+		r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
+
+		ns, err := r.reconcileRootPoolLocation(objectRealm)
+		assert.NoError(t, err)
+		assert.Equal(t, "", ns)
+
+		updated := &cephv1.CephObjectRealm{}
+		require.NoError(t, r.client.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, updated))
+		require.NotNil(t, updated.Status)
+		assert.Equal(t, ".rgw.root", updated.Status.RootPool)
+	})
+
+	t.Run("a realm provisioned before the field existed is pinned to the shared location", func(t *testing.T) {
+		r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
+		objectRealm.Status = &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus}
+		// the fake client has no status subresource; a plain update persists the status
+		require.NoError(t, r.client.Update(ctx, objectRealm))
+
+		ns, err := r.reconcileRootPoolLocation(objectRealm)
+		assert.NoError(t, err)
+		assert.Equal(t, "", ns)
+
+		updated := &cephv1.CephObjectRealm{}
+		require.NoError(t, r.client.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, updated))
+		assert.Equal(t, ".rgw.root", updated.Status.RootPool)
+	})
+
+	t.Run("a spec that disagrees with the published location is refused", func(t *testing.T) {
+		r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
+		objectRealm.Spec.RootPoolNamespaceStrategy = cephv1.RootPoolNamespaceStrategyRealmName
+		objectRealm.Status = &cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root"}
+		require.NoError(t, r.client.Update(ctx, objectRealm))
+
+		_, err := r.reconcileRootPoolLocation(objectRealm)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot be relocated")
+
+		// the published location is the source of truth and stays untouched
+		updated := &cephv1.CephObjectRealm{}
+		require.NoError(t, r.client.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, updated))
+		assert.Equal(t, ".rgw.root", updated.Status.RootPool)
+	})
+
+	t.Run("an unknown strategy is refused", func(t *testing.T) {
+		r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
+		objectRealm.Spec.RootPoolNamespaceStrategy = "MetaPool"
+
+		_, err := r.reconcileRootPoolLocation(objectRealm)
+		assert.Error(t, err)
+	})
+}
+
+func TestCreateCephRealmNamespaced(t *testing.T) {
+	r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
+
+	var getArgs, createArgs []string
+	r.context.Executor = &exectest.MockExecutor{
+		MockExecuteCommandWithTimeout: func(timeout time.Duration, command string, args ...string) (string, error) {
+			if args[0] == "realm" && args[1] == "get" {
+				getArgs = args
+				return "", kexec.CodeExitError{Err: errors.New("exit status 2"), Code: int(syscall.ENOENT)}
+			}
+			if args[0] == "realm" && args[1] == "create" {
+				createArgs = args
+				return realmGetJSON, nil
+			}
+			return "", nil
+		},
+	}
+
+	res, err := r.createCephRealm(objectRealm, name)
+	assert.NoError(t, err)
+	assert.False(t, res.Requeue)
+	for _, flags := range [][]string{getArgs, createArgs} {
+		for _, flag := range []string{
+			"--rgw-realm-root-pool=.rgw.root:" + name,
+			"--rgw-zonegroup-root-pool=.rgw.root:" + name,
+			"--rgw-zone-root-pool=.rgw.root:" + name,
+			"--rgw-period-root-pool=.rgw.root:" + name,
+		} {
+			assert.Contains(t, flags, flag)
+		}
+	}
 }

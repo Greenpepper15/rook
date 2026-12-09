@@ -159,9 +159,19 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 		return reconcile.Result{}, *cephObjectRealm, nil
 	}
 
-	// The CR was just created, initializing status fields
-	if cephObjectRealm.Status == nil {
-		r.updateStatus(k8sutil.ObservedGenerationNotAvailable, request.NamespacedName, k8sutil.EmptyStatus)
+	// Resolve the realm's root pool location (spec rootPoolNamespaceStrategy) and run the
+	// location agreement check before any other status write and before any radosgw-admin
+	// call. The realm's first status write must already publish status.rootPool: a status
+	// without it marks a realm provisioned before the field existed, which lives at the
+	// shared root pool.
+	rootPoolNamespace, locationErr := r.reconcileRootPoolLocation(cephObjectRealm)
+	if locationErr != nil {
+		if cephObjectRealm.GetDeletionTimestamp().IsZero() {
+			return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, cephObjectRealm, request.NamespacedName, "failed to resolve the realm's root pool location", locationErr)
+		}
+		// Realm deletion performs no Ceph-side work, so an unresolved location never blocks
+		// it. Consumers resolve against the published status.rootPool, which stays as is.
+		log.NamedWarning(request.NamespacedName, logger, "continuing realm deletion despite the unresolved root pool location: %v", locationErr)
 	}
 
 	// Make sure a CephCluster is present otherwise do nothing
@@ -223,7 +233,7 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 	// Create/Pull Ceph Realm
 	if cephObjectRealm.Spec.IsPullRealm() {
 		log.NamedDebug(request.NamespacedName, logger, "pull section in realm spec found")
-		_, err = r.pullCephRealm(cephObjectRealm)
+		_, err = r.pullCephRealm(cephObjectRealm, rootPoolNamespace)
 		if err != nil {
 			return reconcile.Result{}, *cephObjectRealm, err
 		}
@@ -233,7 +243,7 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 			return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, cephObjectRealm, request.NamespacedName, "failed to create keys for realm", err)
 		}
 
-		_, err = r.createCephRealm(cephObjectRealm)
+		_, err = r.createCephRealm(cephObjectRealm, rootPoolNamespace)
 		if err != nil {
 			return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, cephObjectRealm, request.NamespacedName, "failed to create ceph realm", err)
 		}
@@ -242,6 +252,7 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 	// Set the realm as default if specified and supported
 	if cephObjectRealm.Spec.DefaultRealm {
 		objCtx := object.NewContext(r.context, r.clusterInfo, cephObjectRealm.Namespace)
+		objCtx.RootPoolNamespace = rootPoolNamespace
 		if err := object.SetDefaultRealm(objCtx, cephObjectRealm.Name); err != nil {
 			return reconcile.Result{}, *cephObjectRealm, errors.Wrapf(err,
 				"failed to set realm %q as default", cephObjectRealm.Name)
@@ -257,7 +268,55 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 	return reconcile.Result{}, *cephObjectRealm, nil
 }
 
-func (r *ReconcileObjectRealm) pullCephRealm(realm *cephv1.CephObjectRealm) (reconcile.Result, error) {
+// reconcileRootPoolLocation derives the realm's root pool location from the spec, publishes it
+// in status.rootPool on the realm's first status write, and runs the location agreement check:
+// a spec whose derived location no longer matches the published one is refused, because
+// topology records cannot be relocated (the CRD immutability rule cannot catch an edit that
+// adds or removes the field). It returns the RADOS namespace of the published location, the
+// empty string for the shared root pool.
+func (r *ReconcileObjectRealm) reconcileRootPoolLocation(realm *cephv1.CephObjectRealm) (string, error) {
+	desired, err := object.DeriveRootPoolLocation(realm.Spec.RootPoolNamespaceStrategy, realm.Name)
+	if err != nil {
+		return "", err
+	}
+
+	published := ""
+	if realm.Status != nil {
+		published = realm.Status.RootPool
+		if published == "" {
+			// the CR has a status but no published location: an operator release that
+			// predates rootPoolNamespaceStrategy provisioned this realm, and such a realm
+			// lives at the shared root pool
+			published = object.SharedRootPoolLocation()
+		}
+	} else {
+		// the CR is new: publish the location derived from the spec before any topology
+		// record is written
+		published = desired
+	}
+
+	namespace, err := object.ParseRootPoolLocation(published)
+	if err != nil {
+		return "", errors.Wrap(err, "invalid root pool location in status.rootPool")
+	}
+
+	if realm.Status == nil || realm.Status.RootPool != published {
+		if realm.Status == nil {
+			realm.Status = &cephv1.ObjectRealmStatus{Phase: k8sutil.EmptyStatus}
+		}
+		realm.Status.RootPool = published
+		if err := reporting.UpdateStatus(r.client, realm); err != nil {
+			return "", errors.Wrapf(err, "failed to publish the realm's root pool location %q", published)
+		}
+	}
+
+	if published != desired {
+		return namespace, errors.Errorf("the realm's topology records live at root pool location %q (status.rootPool) but the spec derives %q: topology records cannot be relocated; revert the rootPoolNamespaceStrategy change", published, desired)
+	}
+	return namespace, nil
+}
+
+func (r *ReconcileObjectRealm) pullCephRealm(realm *cephv1.CephObjectRealm, rootPoolNamespace string) (reconcile.Result, error) {
 	nsName := opcontroller.NsName(realm.Namespace, realm.Name)
 	realmArg := fmt.Sprintf("--rgw-realm=%s", realm.Name)
 	urlArg := fmt.Sprintf("--url=%s", realm.Spec.Pull.Endpoint)
@@ -272,6 +331,7 @@ func (r *ReconcileObjectRealm) pullCephRealm(realm *cephv1.CephObjectRealm) (rec
 	log.NamedDebug(nsName, logger, "keys found to pull realm for CephObjectRealm %q, getting ready to pull from endpoint %q", realm.Name, realm.Spec.Pull.Endpoint)
 
 	objContext := object.NewContext(r.context, r.clusterInfo, realm.Name)
+	objContext.RootPoolNamespace = rootPoolNamespace
 	output, err := object.RunAdminCommandNoMultisite(objContext, false, "realm", "pull", realmArg, urlArg, accessKeyArg, secretKeyArg)
 	if err != nil {
 		return waitForRequeueIfRealmNotReady, errors.Wrapf(err, "realm pull failed for reason: %v", output)
@@ -281,10 +341,11 @@ func (r *ReconcileObjectRealm) pullCephRealm(realm *cephv1.CephObjectRealm) (rec
 	return reconcile.Result{}, nil
 }
 
-func (r *ReconcileObjectRealm) createCephRealm(realm *cephv1.CephObjectRealm) (reconcile.Result, error) {
+func (r *ReconcileObjectRealm) createCephRealm(realm *cephv1.CephObjectRealm, rootPoolNamespace string) (reconcile.Result, error) {
 	nsName := opcontroller.NsName(realm.Namespace, realm.Name)
 	realmArg := fmt.Sprintf("--rgw-realm=%s", realm.Name)
 	objContext := object.NewContext(r.context, r.clusterInfo, realm.Namespace)
+	objContext.RootPoolNamespace = rootPoolNamespace
 
 	_, err := object.RunAdminCommandNoMultisite(objContext, true, "realm", "get", realmArg)
 	if err != nil {
