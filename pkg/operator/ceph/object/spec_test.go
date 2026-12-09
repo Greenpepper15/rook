@@ -1295,6 +1295,64 @@ func TestRgwCommandFlags(t *testing.T) {
 	})
 }
 
+func TestMakeDaemonContainerRootPoolFlags(t *testing.T) {
+	context := &clusterd.Context{Clientset: test.New(t, 3)}
+
+	store := simpleStore()
+	info := clienttest.CreateTestClusterInfo(1)
+	info.CephVersion = cephver.CephVersion{Major: 18, Minor: 2, Extra: 0}
+	info.Namespace = store.Namespace
+	data := cephconfig.NewStatelessDaemonDataPathMap(cephconfig.RgwType, "default", "rook-ceph", "/var/lib/rook/")
+	executorFunc := func(command string, args ...string) (string, error) {
+		idResponse := `{"id":"test-id"}`
+		logger.Infof("Execute: %s %v", command, args)
+		return idResponse, nil
+	}
+	executorFuncTimeout := func(timeout time.Duration, command string, args ...string) (string, error) {
+		testResponse := `{"id": "test-id"}`
+		logger.Infof("Execute: %s %v", command, args)
+		return testResponse, nil
+	}
+	executor := &exectest.MockExecutor{
+		MockExecuteCommandWithOutput:         executorFunc,
+		MockExecuteCommandWithCombinedOutput: executorFunc,
+		MockExecuteCommandWithTimeout:        executorFuncTimeout,
+	}
+	context.Executor = executor
+
+	c := &clusterConfig{
+		clusterInfo: info,
+		store:       store,
+		context:     context,
+		rookVersion: "rook/rook:myversion",
+		clusterSpec: &cephv1.ClusterSpec{
+			CephVersion: cephv1.CephVersionSpec{Image: "quay.io/ceph/ceph:v19.3"},
+		},
+		DataPathMap: data,
+	}
+
+	t.Run("no namespace, no root pool flags", func(t *testing.T) {
+		container, err := c.makeDaemonContainer(&rgwConfig{ResourceName: "rook-ceph-rgw-default-a", DaemonID: "default-a"})
+		assert.NoError(t, err)
+		for _, arg := range container.Args {
+			assert.NotContains(t, arg, "root-pool")
+		}
+	})
+
+	t.Run("namespaced store carries the four root pool flags", func(t *testing.T) {
+		container, err := c.makeDaemonContainer(&rgwConfig{ResourceName: "rook-ceph-rgw-default-a", DaemonID: "default-a", RootPoolNamespace: "my-store"})
+		assert.NoError(t, err)
+		for _, flag := range []string{
+			"--rgw-realm-root-pool=.rgw.root:my-store",
+			"--rgw-zonegroup-root-pool=.rgw.root:my-store",
+			"--rgw-zone-root-pool=.rgw.root:my-store",
+			"--rgw-period-root-pool=.rgw.root:my-store",
+		} {
+			assert.Contains(t, container.Args, flag)
+		}
+	})
+}
+
 func TestRgwShouldRaiseNofileLimit(t *testing.T) {
 	context := &clusterd.Context{Clientset: test.New(t, 3)}
 	store := simpleStore()

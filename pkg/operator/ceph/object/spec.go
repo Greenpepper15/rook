@@ -506,6 +506,13 @@ func (c *clusterConfig) makeDaemonContainer(rgwConfig *rgwConfig) (v1.Container,
 		container.Args = append(container.Args, cephconfig.NewFlag("service_unique_id", serviceUniqueId))
 	}
 
+	if rgwConfig.RootPoolNamespace != "" {
+		// rootPoolNamespaceStrategy: the daemon resolves its topology records from the realm's
+		// RADOS namespace of `.rgw.root`. It learns the location from its own command line, so
+		// a restarted or rescheduled pod depends on nothing but its pod template.
+		container.Args = append(container.Args, rootPoolArgs(rootPoolLocation(rgwConfig.RootPoolNamespace))...)
+	}
+
 	// If the startup probe is enabled
 	container = cephconfig.ConfigureStartupProbe(container, c.store.Spec.HealthCheck.StartupProbe)
 	// If the readiness probe is enabled
