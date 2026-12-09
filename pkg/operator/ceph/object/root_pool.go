@@ -17,10 +17,13 @@ limitations under the License.
 package object
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/pkg/errors"
 	cephv1 "github.com/rook/rook/pkg/apis/ceph.rook.io/v1"
+	cephclient "github.com/rook/rook/pkg/daemon/ceph/client"
+	"github.com/rook/rook/pkg/util/log"
 )
 
 // RGW and radosgw-admin resolve the pools holding the RGW topology records (realm, zone group,
@@ -120,4 +123,59 @@ func RealmRootPoolNamespace(realm *cephv1.CephObjectRealm) (string, error) {
 		return "", err
 	}
 	return ParseRootPoolLocation(location)
+}
+
+// listRealmsAtRootPoolLocation runs `radosgw-admin realm list` with the four root pool options
+// pointed explicitly at the given RADOS namespace of `.rgw.root` (the empty namespace is the
+// un-namespaced pool itself) and returns the realm names it reports.
+func listRealmsAtRootPoolLocation(objContext *Context, namespace string) ([]string, error) {
+	// the explicit args carry the location; zero the context's own namespace so the
+	// overrides are not emitted twice
+	locationContext := *objContext
+	locationContext.RootPoolNamespace = ""
+	args := append([]string{"realm", "list"}, rootPoolArgs(rootPoolLocation(namespace))...)
+	output, err := RunAdminCommandNoMultisite(&locationContext, true, args...)
+	if err != nil {
+		// exit status 2 means no realm exists at the location
+		if strings.Index(err.Error(), "exit status 2") == 0 {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+
+	var r realmType
+	if err := json.Unmarshal([]byte(output), &r); err != nil {
+		return nil, errors.Wrap(err, "failed to unmarshal realms")
+	}
+	return r.Realms, nil
+}
+
+// canDeleteRootPool reports whether deleting the shared `.rgw.root` pool is provably safe while
+// tearing down the last single-site object store. The lastStore signal comes from `realm list`,
+// which reports only the realms at the caller's own root pool location: it cannot see realms
+// stored in other RADOS namespaces of the pool (spec rootPoolNamespaceStrategy), and a
+// namespaced store's list never sees shared realms. Deleting the pool destroys every namespace
+// in it, so every RADOS namespace that still holds objects is checked for realms, and only a
+// check that proves the whole pool realm-free lets the deletion proceed. An occupied or
+// unverifiable pool is retained with a log naming the reason, the store's own teardown
+// continues either way, and retaining `.rgw.root` is already the normal outcome whenever
+// another realm exists.
+func canDeleteRootPool(objContext *Context) bool {
+	namespaces, err := cephclient.RadosNamespacesWithObjects(objContext.Context, objContext.clusterInfo, rootPool)
+	if err != nil {
+		log.NamedWarning(objContext.NsName(), logger, "not deleting pool %q: cannot list its rados namespaces to verify that no other realm still uses it. %v", rootPool, err)
+		return false
+	}
+	for _, namespace := range namespaces {
+		realms, err := listRealmsAtRootPoolLocation(objContext, namespace)
+		if err != nil {
+			log.NamedWarning(objContext.NsName(), logger, "not deleting pool %q: cannot verify that root pool location %q holds no realm. %v", rootPool, rootPoolLocation(namespace), err)
+			return false
+		}
+		if len(realms) > 0 {
+			log.NamedInfo(objContext.NsName(), logger, "not deleting pool %q: realms %v still live at root pool location %q", rootPool, realms, rootPoolLocation(namespace))
+			return false
+		}
+	}
+	return true
 }

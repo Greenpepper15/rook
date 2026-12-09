@@ -715,7 +715,11 @@ func getObjectStores(context *Context) ([]string, error) {
 
 func DeletePools(ctx *Context, lastStore bool, poolPrefix string) error {
 	pools := append(metadataPools, dataPoolName)
-	if lastStore {
+	// lastStore is computed from a `realm list` scoped to this store's own root pool
+	// location, which cannot see realms living in other RADOS namespaces of `.rgw.root`
+	// (spec rootPoolNamespaceStrategy), so re-check the whole pool before destroying it and
+	// every namespace it contains
+	if lastStore && canDeleteRootPool(ctx) {
 		pools = append(pools, rootPool)
 	}
 

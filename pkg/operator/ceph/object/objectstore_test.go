@@ -515,11 +515,36 @@ func TestConfigureStoreWithSharedPools(t *testing.T) {
 }
 
 func TestDeleteStore(t *testing.T) {
-	deleteStore(t, "myobj", `"mystore","myobj"`, false)
-	deleteStore(t, "myobj", `"myobj"`, true)
+	t.Run("another store shares the root pool: not the last store, .rgw.root stays", func(t *testing.T) {
+		deleteStore(t, "myobj", `"mystore","myobj"`, "", nil, "", false)
+	})
+	t.Run("last store, only residue in the default namespace: delete .rgw.root", func(t *testing.T) {
+		deleteStore(t, "myobj", `"myobj"`, "\tdefault.realm.1\n\tperiods.5.1", map[string]string{
+			".rgw.root": `{"realms":[]}`,
+		}, "", true)
+	})
+	t.Run("a namespaced realm is invisible to the last shared store's realm list: keep .rgw.root", func(t *testing.T) {
+		deleteStore(t, "myobj", `"myobj"`, "\tperiods.5.1\nblue\trealms.abc", map[string]string{
+			".rgw.root":      `{"realms":[]}`,
+			".rgw.root:blue": `{"realms":["blue"]}`,
+		}, "", false)
+	})
+	t.Run("the namespace listing fails: inconclusive, keep .rgw.root", func(t *testing.T) {
+		deleteStore(t, "myobj", `"myobj"`, "error", nil, "", false)
+	})
+	t.Run("a namespaced store's own realm records still present: keep .rgw.root", func(t *testing.T) {
+		deleteStore(t, "myobj", `"myobj"`, "myobj\tperiods.5.1", map[string]string{
+			".rgw.root:myobj": `{"realms":["myobj"]}`,
+		}, "myobj", false)
+	})
+	t.Run("a namespaced store is the provably last user: delete .rgw.root", func(t *testing.T) {
+		deleteStore(t, "myobj", `"myobj"`, "myobj\tperiods.5.1", map[string]string{
+			".rgw.root:myobj": `{"realms":[]}`,
+		}, "myobj", true)
+	})
 }
 
-func deleteStore(t *testing.T, name string, existingStores string, expectedDeleteRootPool bool) {
+func deleteStore(t *testing.T, name string, existingStores string, radosLsAllOutput string, realmsByLocation map[string]string, contextRootPoolNamespace string, expectedDeleteRootPool bool) {
 	realmDeleted := false
 	zoneDeleted := false
 	zoneGroupDeleted := false
@@ -528,7 +553,28 @@ func deleteStore(t *testing.T, name string, existingStores string, expectedDelet
 	executor := &exectest.MockExecutor{}
 	deletedRootPool := false
 	deletedErasureCodeProfile := false
+	// set once the occupancy check has listed the rados namespaces of `.rgw.root`; the realm
+	// lists that follow it probe explicit root pool locations
+	radosLsAllSeen := false
+	// the location probed by a `realm list`, read from its --rgw-realm-root-pool flag; empty
+	// when the command carries no such flag
+	rootPoolFlagLocation := func(args []string) string {
+		for _, arg := range args {
+			if location, ok := strings.CutPrefix(arg, "--rgw-realm-root-pool="); ok {
+				return location
+			}
+		}
+		return ""
+	}
 	mockExecutorFuncOutput := func(command string, args ...string) (string, error) {
+		if command == "rados" && args[2] == "--all" && args[3] == "ls" {
+			assert.Equal(t, rootPool, args[1])
+			radosLsAllSeen = true
+			if radosLsAllOutput == "error" {
+				return "", errors.New("induced rados ls error")
+			}
+			return radosLsAllOutput, nil
+		}
 		if args[0] == "osd" {
 			if args[1] == "pool" {
 				if args[2] == "get" {
@@ -568,6 +614,17 @@ func deleteStore(t *testing.T, name string, existingStores string, expectedDelet
 				return "", nil
 			}
 			if args[1] == "list" {
+				// the occupancy check's realm lists carry explicit root pool flags, but
+				// so does every radosgw-admin call of a namespaced store (the Context
+				// appends them, contextRootPoolNamespace) — including the realm list
+				// that computes existingStores. Only the occupancy check runs after
+				// `rados --all ls`, so that is the discriminator.
+				if location := rootPoolFlagLocation(args); radosLsAllSeen && location != "" {
+					if realms, ok := realmsByLocation[location]; ok {
+						return realms, nil
+					}
+					return `{"realms":[]}`, nil
+				}
 				return fmt.Sprintf(`{"realms":[%s]}`, existingStores), nil
 			}
 		}
@@ -601,7 +658,7 @@ func deleteStore(t *testing.T, name string, existingStores string, expectedDelet
 	executor.MockExecuteCommandWithTimeout = executorFuncWithTimeout
 	executor.MockExecuteCommandWithOutput = executorFunc
 	executor.MockExecuteCommandWithCombinedOutput = executorFunc
-	context := &Context{Context: &clusterd.Context{Executor: executor}, Name: "myobj", clusterInfo: client.AdminTestClusterInfo("mycluster")}
+	context := &Context{Context: &clusterd.Context{Executor: executor}, Name: "myobj", clusterInfo: client.AdminTestClusterInfo("mycluster"), RootPoolNamespace: contextRootPoolNamespace}
 
 	// Delete an object store without deleting the pools
 	spec := cephv1.ObjectStoreSpec{}
