@@ -728,6 +728,51 @@ func TestRealmDeletionBlockedOnUnresolvedLocation(t *testing.T) {
 	assert.Equal(t, ".rgw.root", got.Status.RootPool)
 }
 
+func TestRealmDeletionReleasedWhenNeverProvisioned(t *testing.T) {
+	// a deleting realm without a status never completed a first reconcile, so nothing was
+	// provisioned at any location: its deletion must release even while the root pool
+	// location cannot be resolved (e.g. an unknown strategy value from a newer CRD)
+	ctx := t.Context()
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}}
+
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectRealm{}, &cephv1.CephObjectRealmList{}, &cephv1.CephCluster{}, &cephv1.CephClusterList{})
+
+	realm := &cephv1.CephObjectRealm{
+		TypeMeta: metav1.TypeMeta{Kind: "CephObjectRealm"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         namespace,
+			Finalizers:        []string{"cephobjectrealm.ceph.rook.io"},
+			DeletionTimestamp: &metav1.Time{Time: time.Now()},
+		},
+		Spec: cephv1.ObjectRealmSpec{RootPoolNamespaceStrategy: "MetaPool"},
+	}
+	cephCluster := &cephv1.CephCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: namespace, Namespace: namespace},
+		Status:     cephv1.ClusterStatus{CephStatus: &cephv1.CephStatus{Health: "HEALTH_OK"}},
+	}
+
+	r := &ReconcileObjectRealm{
+		client:           test.NewFakeClientWithKind(s, realm, cephCluster),
+		scheme:           s,
+		context:          &clusterd.Context{Clientset: k8sfake.NewClientset(), RookClientset: rookclient.NewSimpleClientset()},
+		opManagerContext: ctx,
+		recorder:         events.NewFakeRecorder(50),
+	}
+
+	res, _, err := r.reconcile(req)
+	require.NoError(t, err)
+	assert.False(t, res.Requeue)
+
+	got := &cephv1.CephObjectRealm{}
+	if err := r.client.Get(ctx, req.NamespacedName, got); err != nil {
+		assert.True(t, kerrors.IsNotFound(err), "unexpected error: %v", err)
+	} else {
+		assert.NotContains(t, got.Finalizers, "cephobjectrealm.ceph.rook.io")
+	}
+}
+
 func TestCreateCephRealmNamespaced(t *testing.T) {
 	r, objectRealm := getObjectRealmAndReconcileObjectRealm(t)
 

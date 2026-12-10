@@ -201,6 +201,17 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 		// location, so the gate is load-bearing even without dependents. Fix the spec, or
 		// remove the finalizer by hand to force the deletion through.
 		if locationErr != nil {
+			if cephObjectRealm.Status == nil {
+				// a deleting realm without a status never completed a first reconcile: the
+				// first status write precedes the first topology write, so nothing was
+				// provisioned at any location and there is nothing whose cleanup location
+				// matters (e.g. an unknown strategy value) — release the CR instead of
+				// wedging its deletion
+				if err := opcontroller.RemoveFinalizer(r.opManagerContext, r.client, cephObjectRealm); err != nil {
+					return reconcile.Result{}, *cephObjectRealm, errors.Wrap(err, "failed to remove finalizer")
+				}
+				return reconcile.Result{}, *cephObjectRealm, nil
+			}
 			return waitForRequeueIfRealmNotReady, *cephObjectRealm, errors.Wrap(locationErr, "cannot delete the realm while its root pool location is unresolved")
 		}
 		// Zone groups need the realm CR to reconcile, and object stores look it up even while they

@@ -1047,6 +1047,46 @@ func TestCephObjectStoreControllerMultisiteNamespacedRootPool(t *testing.T) {
 		require.NotNil(t, updated.Status)
 		assert.NotEqual(t, cephv1.ConditionFailure, updated.Status.Phase)
 	})
+
+	t.Run("a store converted from another layout is refused", func(t *testing.T) {
+		// a single update can drop rootPoolNamespaceStrategy while adding zone.name, which
+		// admission cannot catch: the store's published location then disagrees with the
+		// realm's, and following the realm would silently abandon the store's records
+		objectRealm := newObjectRealm(&cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root:realm-a"})
+		objectStore := newObjectStore()
+		objectStore.Status = &cephv1.ObjectStoreStatus{Phase: cephv1.ConditionReady, RootPool: ".rgw.root:" + store}
+		r := newEnvironment(t, objectRealm, objectStore)
+
+		_, err := r.Reconcile(ctx, req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot be relocated")
+
+		updated := &cephv1.CephObjectStore{}
+		require.NoError(t, r.client.Get(ctx, req.NamespacedName, updated))
+		require.NotNil(t, updated.Status)
+		assert.Equal(t, ".rgw.root:"+store, updated.Status.RootPool, "the published location is the source of truth and stays untouched")
+	})
+
+	t.Run("deletion of a converted store blocks", func(t *testing.T) {
+		// the multisite cleanup runs at the realm's published location, so a store whose own
+		// published location disagrees must not release its finalizer there
+		objectRealm := newObjectRealm(&cephv1.ObjectRealmStatus{Phase: k8sutil.ReadyStatus, RootPool: ".rgw.root:realm-a"})
+		objectStore := newObjectStore()
+		objectStore.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		objectStore.Status = &cephv1.ObjectStoreStatus{Phase: cephv1.ConditionReady, RootPool: ".rgw.root:" + store}
+		r := newEnvironment(t, objectRealm, objectStore)
+
+		// ReportReconcileResult folds the error into the requeueing result
+		res, err := r.Reconcile(ctx, req)
+		assert.NoError(t, err)
+		assert.True(t, res.Requeue || res.RequeueAfter > 0, "expected requeue while the locations disagree")
+
+		updated := &cephv1.CephObjectStore{}
+		require.NoError(t, r.client.Get(ctx, req.NamespacedName, updated))
+		assert.Contains(t, updated.Finalizers, "cephobjectstore.ceph.rook.io")
+		require.NotNil(t, updated.Status)
+		assert.Equal(t, ".rgw.root:"+store, updated.Status.RootPool)
+	})
 }
 
 func TestCephObjectStoreControllerZoneNotReady(t *testing.T) {
@@ -2048,6 +2088,42 @@ func TestKeyRotation(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Contains(t, secret.StringData["keyring"], "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC==")
 	})
+}
+
+func TestStoreDeletionReleasedWhenNeverProvisioned(t *testing.T) {
+	// a deleting store without a status never completed a first reconcile, so nothing was
+	// provisioned at any location: its deletion must release even while the root pool
+	// location cannot be resolved (e.g. an unknown strategy value from a newer CRD), and
+	// without requiring the CephCluster
+	ctx := context.TODO()
+	nsName := types.NamespacedName{Name: "my-store", Namespace: "rook-ceph"}
+
+	objectStore := &cephv1.CephObjectStore{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              nsName.Name,
+			Namespace:         nsName.Namespace,
+			Finalizers:        []string{"cephobjectstore.ceph.rook.io"},
+			DeletionTimestamp: &metav1.Time{Time: time.Now()},
+		},
+		TypeMeta: metav1.TypeMeta{Kind: "CephObjectStore"},
+		Spec:     cephv1.ObjectStoreSpec{RootPoolNamespaceStrategy: "MetaPool"},
+	}
+
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion, &cephv1.CephObjectStore{})
+	cl := test.NewFakeClientWithKind(s, objectStore)
+	r := &ReconcileCephObjectStore{client: cl, scheme: s, opManagerContext: ctx}
+
+	res, _, err := r.reconcile(reconcile.Request{NamespacedName: nsName})
+	require.NoError(t, err)
+	assert.False(t, res.Requeue)
+
+	got := &cephv1.CephObjectStore{}
+	if err := r.client.Get(ctx, nsName, got); err != nil {
+		assert.True(t, k8serrors.IsNotFound(err), "unexpected error: %v", err)
+	} else {
+		assert.NotContains(t, got.Finalizers, "cephobjectstore.ceph.rook.io")
+	}
 }
 
 func TestReconcileStoreRootPoolLocation(t *testing.T) {

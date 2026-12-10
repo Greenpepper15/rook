@@ -322,6 +322,17 @@ func (r *ReconcileCephObjectStore) reconcile(request reconcile.Request) (reconci
 				// handling and blocks on it there
 				log.NamedWarning(request.NamespacedName, logger, "deferring the unresolved root pool location to the deletion path: %v", err)
 			} else if cephObjectStore.Status == nil {
+				if !cephObjectStore.GetDeletionTimestamp().IsZero() {
+					// a deleting store without a status never completed a first reconcile:
+					// the first status write precedes every topology record and pool write,
+					// so nothing was provisioned at any location and there is nothing to
+					// clean up — release the CR instead of wedging its deletion on a
+					// location that never existed (e.g. an unknown strategy value)
+					if err := opcontroller.RemoveFinalizer(r.opManagerContext, r.client, cephObjectStore); err != nil {
+						return reconcile.Result{}, *cephObjectStore, errors.Wrap(err, "failed to remove finalizer")
+					}
+					return reconcile.Result{}, *cephObjectStore, nil
+				}
 				// never create the store's first status without rootPool, which includes the
 				// failure where the publication itself could not run: a status written below
 				// would make the next reconcile misread this CR as one provisioned before
@@ -427,6 +438,17 @@ func (r *ReconcileCephObjectStore) reconcile(request reconcile.Request) (reconci
 			if !kerrors.IsNotFound(err) {
 				return reconcile.Result{}, *cephObjectStore, errors.Wrapf(err, "failed to get object context")
 			}
+		}
+
+		// The agreement check gates multisite deletion too: the cleanup below runs at the
+		// realm's published location, and a store published at a different location was
+		// converted from another layout, so its records live elsewhere. Revert the spec, or
+		// remove the finalizer by hand to abandon the cleanup.
+		if cephObjectStore.Spec.IsMultisite() && cephObjectStore.Status != nil && cephObjectStore.Status.RootPool != "" &&
+			cephObjectStore.Status.RootPool != rootPoolLocation(objCtx.RootPoolNamespace) {
+			return opcontroller.WaitForRequeueIfFinalizerBlocked, *cephObjectStore, errors.Errorf(
+				"cannot delete object store %q: its topology records live at root pool location %q (status.rootPool) but the zone's realm publishes %q",
+				request.NamespacedName.String(), cephObjectStore.Status.RootPool, rootPoolLocation(objCtx.RootPoolNamespace))
 		}
 
 		// Check dependents only if we have a working multisite context.
@@ -676,8 +698,19 @@ func (r *ReconcileCephObjectStore) reconcileCreateObjectStore(cephObjectStore *c
 
 		// Publish the resolved root pool location. For a multisite store this is the realm's
 		// published location, resolved through the CR reference chain by NewMultisiteContext;
-		// for a single-site store it restates the owner check in reconcile().
-		if err := r.publishRootPoolLocation(namespacedName, rootPoolLocation(objContext.RootPoolNamespace)); err != nil {
+		// for a single-site store it restates the owner check in reconcile(). The agreement
+		// check covers the multisite path too: a store already published at a different
+		// location was converted from another layout (for example a namespaced standalone
+		// store whose spec gained zone.name in the same update that dropped the strategy,
+		// which admission cannot catch), and following the realm would silently abandon the
+		// store's records. An empty published location is no disagreement: the first generic
+		// status write precedes the realm resolution.
+		resolvedLocation := rootPoolLocation(objContext.RootPoolNamespace)
+		if cephObjectStore.Status != nil && cephObjectStore.Status.RootPool != "" && cephObjectStore.Status.RootPool != resolvedLocation {
+			return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, namespacedName, "failed to resolve the object store's root pool location",
+				errors.Errorf("the object store's topology records live at root pool location %q (status.rootPool) but the resolved location is %q: topology records cannot be relocated; revert the spec change", cephObjectStore.Status.RootPool, resolvedLocation))
+		}
+		if err := r.publishRootPoolLocation(namespacedName, resolvedLocation); err != nil {
 			return r.setFailedStatus(k8sutil.ObservedGenerationNotAvailable, namespacedName, "failed to publish the object store's root pool location", err)
 		}
 
