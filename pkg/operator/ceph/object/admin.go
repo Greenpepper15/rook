@@ -141,7 +141,7 @@ func NewMultisiteContext(context *clusterd.Context, clusterInfo *cephclient.Clus
 		return nil, err
 	}
 
-	realmName, zoneGroupName, zoneName, rootPoolNamespace, err := getMultisiteForObjectStore(clusterInfo.Context, context, &store.Spec, store.Namespace, store.Name)
+	realmName, zoneGroupName, zoneName, rootPoolNamespace, err := getMultisiteForObjectStore(clusterInfo.Context, context, store)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to get realm/zone group/zone for object store %q", nsName)
 	}

@@ -231,7 +231,8 @@ func deleteSingleSiteRealmAndPools(objContext *Context, spec cephv1.ObjectStoreS
 
 // This is used for quickly getting the name of the realm, zone group, zone, and `.rgw.root`
 // namespace (spec rootPoolNamespaceStrategy) for an object-store to pass into a Context
-func getMultisiteForObjectStore(ctx context.Context, clusterdContext *clusterd.Context, spec *cephv1.ObjectStoreSpec, namespace, name string) (string, string, string, string, error) {
+func getMultisiteForObjectStore(ctx context.Context, clusterdContext *clusterd.Context, store *cephv1.CephObjectStore) (string, string, string, string, error) {
+	spec, namespace, name := &store.Spec, store.Namespace, store.Name
 	if spec.IsExternal() {
 		// In https://github.com/rook/rook/issues/6342, it was determined that
 		// a multisite context isn't needed for external mode CephObjectStores.
@@ -264,10 +265,24 @@ func getMultisiteForObjectStore(ctx context.Context, clusterdContext *clusterd.C
 	}
 
 	// single-site: the store owns rootPoolNamespaceStrategy and the realm is named after the
-	// store, so the location derives from the store's own spec
-	location, err := DeriveRootPoolLocation(spec.RootPoolNamespaceStrategy, name)
-	if err != nil {
-		return "", "", "", "", err
+	// store. The published status.rootPool is the source of truth, so the consumers of this
+	// context keep operating at the records' real location even while the owner refuses a
+	// disagreeing spec; the spec seeds only a store that has not published yet (the owner
+	// publishes before the first topology write).
+	location := ""
+	if store.Status != nil {
+		location = store.Status.RootPool
+		if location == "" {
+			// a status without a published location marks a store provisioned before
+			// rootPoolNamespaceStrategy existed, pinned to the shared root pool
+			location = SharedRootPoolLocation()
+		}
+	} else {
+		derived, err := DeriveRootPoolLocation(spec.RootPoolNamespaceStrategy, name)
+		if err != nil {
+			return "", "", "", "", err
+		}
+		location = derived
 	}
 	rootPoolNamespace, err := ParseRootPoolLocation(location)
 	if err != nil {
