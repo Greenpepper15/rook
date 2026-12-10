@@ -60,7 +60,9 @@ When the realm's topology records (realm, zone group, zone, and period) should n
 `.rgw.root` pool with other realms, set `rootPoolNamespaceStrategy: RealmName` on the CephObjectRealm. The zone
 group, zone, and object store controllers for that realm follow the realm's resolved location, published in the
 realm's `status.rootPool`. The field is immutable and only applies to newly created (or pulled) realms. See
-[Namespacing the RGW topology pool](object-storage.md#namespacing-the-rgw-topology-pool) for details.
+[Namespacing the RGW topology pool](object-storage.md#namespacing-the-rgw-topology-pool) for details. The
+out-of-band `radosgw-admin` commands shown in this document address the shared `.rgw.root`; for a namespaced
+realm, pass the four root pool overrides shown there.
 
 When a realm or zone group CR is deleted the underlying ceph realm/zone group is not deleted. See the "Multisite Cleanup" section for more information.
 

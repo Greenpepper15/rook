@@ -248,7 +248,7 @@ Operational notes:
   resolved location is surfaced in its own realm and store statuses.
 * When the last object store is deleted (with `preservePoolsOnDelete: false`), Rook deletes the
   `.rgw.root` pool only after verifying that no RADOS namespace of the pool still holds a realm, so
-  a store sharing `.rgw.root` can never remove the topology of realms namespaced into it (and vice
+  a store sharing `.rgw.root` does not remove the topology of realms namespaced into it (and vice
   versa).
 * `rootPoolNamespaceStrategy` has no effect on external object stores
   (`spec.gateway.externalRgwEndpoints`): Rook runs no RGW daemon and issues no `radosgw-admin`

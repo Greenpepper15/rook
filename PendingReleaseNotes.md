@@ -13,8 +13,9 @@ Notes for the v1.22.0 release, including breaking changes and new features.
 
 - Object: Multisite teardown is stricter when a finalizer was removed by force: a CephObjectZone whose zone group or
   realm CR is gone, and a multisite CephObjectStore whose zone/zone group/realm CR chain cannot be resolved, now block
-  their deletion with an error instead of skipping the Ceph-side cleanup. Recreate the missing CR, or remove the blocked
-  CR's finalizer by hand to abandon the cleanup.
+  their deletion with an error instead of skipping the Ceph-side cleanup. Recreate the missing CR with the spec it
+  previously had (a recreated CR resolves its locations from its spec again), or remove the blocked CR's finalizer by
+  hand to abandon the cleanup.
 
 ## Features
 

@@ -101,7 +101,7 @@ When the `zone` section is set pools with the object stores name will not be cre
 
 ### Realm
 
-* `defaultRealm`: When set to true, Rook will mark the CephObjectStore's realm as the default realm in the Ceph cluster. Only one realm can be marked default. Ceph does not allow default to be unassigned after it is assigned; a different realm can be marked default instead.
+* `defaultRealm`: When set to true, Rook will mark the CephObjectStore's realm as the default realm in the Ceph cluster. Only one realm can be marked default per root pool location: a realm namespaced by `rootPoolNamespaceStrategy` keeps its default marker at its own location and does not compete with realms elsewhere. Ceph does not allow default to be unassigned after it is assigned; a different realm can be marked default instead.
 * `rootPoolNamespaceStrategy`: Controls where the object store's RGW topology records (realm, zone group, zone, and
     period) are stored. When unset, the records share the cluster-wide `.rgw.root` pool with every other realm.
     `RealmName` stores them in the RADOS namespace of `.rgw.root` named after the store's realm (in single-site, the
