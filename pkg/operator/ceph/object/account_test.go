@@ -44,11 +44,12 @@ const (
 )
 
 type purgeJobInput struct {
-	accountID       string
-	dataDirHostPath string
-	realm           string
-	zoneGroup       string
-	zone            string
+	accountID         string
+	dataDirHostPath   string
+	realm             string
+	zoneGroup         string
+	zone              string
+	rootPoolNamespace string
 }
 
 func benignPurgeJobInput() purgeJobInput {
@@ -79,11 +80,12 @@ func (in purgeJobInput) container(t *testing.T) corev1.Container {
 	t.Helper()
 	clusterInfo := cephclient.AdminTestClusterInfo(purgeTestNamespace)
 	opsCtx := &AdminOpsContext{Context: Context{
-		clusterInfo: clusterInfo,
-		Name:        "my-store",
-		Realm:       in.realm,
-		ZoneGroup:   in.zoneGroup,
-		Zone:        in.zone,
+		clusterInfo:       clusterInfo,
+		Name:              "my-store",
+		Realm:             in.realm,
+		ZoneGroup:         in.zoneGroup,
+		Zone:              in.zone,
+		RootPoolNamespace: in.rootPoolNamespace,
 	}}
 	spec := &cephv1.ClusterSpec{
 		DataDirHostPath: in.dataDirHostPath,
@@ -212,6 +214,28 @@ func TestMakeAccountPurgeJob(t *testing.T) {
 			assert.Equal(t, tc.wantExitCode, run.exitCode, "output: %s", run.output)
 			assert.Equal(t, tc.wantOutput+"\n", run.output)
 		})
+	}
+}
+
+func TestMakeAccountPurgeJobNamespacedRootPool(t *testing.T) {
+	// a namespaced store's purge Job must carry the root pool overrides: its radosgw-admin
+	// runs outside the operator's command plumbing, and without them the command resolves
+	// the shared root pool, misses the store's realm, and reports the account as already gone
+	in := benignPurgeJobInput()
+	in.rootPoolNamespace = "my-store"
+	cmd := commandLine(in.container(t))
+	for _, flag := range []string{
+		"--rgw-realm-root-pool=.rgw.root:my-store",
+		"--rgw-zonegroup-root-pool=.rgw.root:my-store",
+		"--rgw-zone-root-pool=.rgw.root:my-store",
+		"--rgw-period-root-pool=.rgw.root:my-store",
+	} {
+		assert.Contains(t, cmd, flag)
+	}
+
+	// an un-namespaced store passes no overrides
+	for _, arg := range commandLine(benignPurgeJobInput().container(t)) {
+		assert.NotContains(t, arg, "-root-pool=")
 	}
 }
 

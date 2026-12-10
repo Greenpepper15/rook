@@ -192,6 +192,15 @@ func makeAccountPurgeJob(uid types.UID, nsName types.NamespacedName, adminOpsCon
 			fmt.Sprintf("--rgw-zone=%s", adminOpsContext.Zone),
 		)
 	}
+
+	// A namespaced store keeps its topology records at a RADOS namespace of .rgw.root (spec
+	// rootPoolNamespaceStrategy). The Job's radosgw-admin runs outside the operator's command
+	// plumbing, so the root pool overrides must be passed explicitly here, or the command
+	// resolves the shared root pool, misses the store's realm, and exits with ENOENT — which
+	// the purge script treats as "already gone".
+	if adminOpsContext.RootPoolNamespace != "" {
+		args = append(args, rootPoolArgs(rootPoolLocation(adminOpsContext.RootPoolNamespace))...)
+	}
 	keyringFile := fmt.Sprintf("%s.keyring", clusterInfo.CephCred.Username)
 	keyringFilePath := fmt.Sprintf("%s/%s/%s", cephClusterSpec.DataDirHostPath, nsName.Namespace, keyringFile)
 	configFile := fmt.Sprintf("%s.config", clusterInfo.Namespace)
