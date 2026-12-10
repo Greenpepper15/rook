@@ -196,8 +196,10 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 	if !cephObjectRealm.GetDeletionTimestamp().IsZero() {
 		// The location agreement check gates deletion too (design: the check runs on every
 		// reconcile, also while the CR is being deleted): consumers resolve their cleanup
-		// location from this realm's published status for as long as they exist. Fix the
-		// spec, or remove the finalizer by hand to force the deletion through.
+		// location from this realm's published status for as long as they exist, and any
+		// Ceph-side realm cleanup this controller grows later must run at the agreed
+		// location, so the gate is load-bearing even without dependents. Fix the spec, or
+		// remove the finalizer by hand to force the deletion through.
 		if locationErr != nil {
 			return waitForRequeueIfRealmNotReady, *cephObjectRealm, errors.Wrap(locationErr, "cannot delete the realm while its root pool location is unresolved")
 		}
