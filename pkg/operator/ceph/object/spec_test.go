@@ -1340,7 +1340,8 @@ func TestMakeDaemonContainerRootPoolFlags(t *testing.T) {
 	})
 
 	t.Run("namespaced store carries the four root pool flags", func(t *testing.T) {
-		container, err := c.makeDaemonContainer(&rgwConfig{ResourceName: "rook-ceph-rgw-default-a", DaemonID: "default-a", RootPoolNamespace: "my-store"})
+		c.rootPoolNamespace = "my-store"
+		container, err := c.makeDaemonContainer(&rgwConfig{ResourceName: "rook-ceph-rgw-default-a", DaemonID: "default-a"})
 		assert.NoError(t, err)
 		for _, flag := range []string{
 			"--rgw-realm-root-pool=.rgw.root:my-store",

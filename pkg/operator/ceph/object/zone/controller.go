@@ -405,10 +405,7 @@ func (r *ReconcileObjectZone) getCephObjectZoneGroup(zone *cephv1.CephObjectZone
 func (r *ReconcileObjectZone) getRootPoolNamespace(namespace, realmName string) (string, error) {
 	realm := &cephv1.CephObjectRealm{}
 	if err := r.client.Get(r.opManagerContext, types.NamespacedName{Name: realmName, Namespace: namespace}, realm); err != nil {
-		if kerrors.IsNotFound(err) {
-			return "", errors.Wrapf(err, "realm %q not found: cannot resolve the zone's root pool location", realmName)
-		}
-		return "", errors.Wrapf(err, "error getting CephObjectRealm %q", realmName)
+		return "", errors.Wrapf(err, "failed to get realm %q to resolve the zone's root pool location", realmName)
 	}
 	return object.RealmRootPoolNamespace(realm)
 }

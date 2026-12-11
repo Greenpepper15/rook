@@ -23,6 +23,7 @@ import (
 	"net/http/httputil"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -267,12 +268,10 @@ func RunAdminCommandNoMultisiteWithTimeout(c *Context, expectJSON bool, timeout 
 	nsName := controller.NsName(c.clusterInfo.Namespace, c.Name)
 
 	// rootPoolNamespaceStrategy: resolve the realm's topology records from their RADOS
-	// namespace. Built as a fresh slice because args may alias a caller's slice that is
-	// appended to again on retries.
+	// namespace. Concat builds a fresh slice: args may alias a caller's slice that is appended
+	// to again on retries.
 	if c.RootPoolNamespace != "" {
-		withRootPool := make([]string, 0, len(args)+len(rootPoolOptionNames))
-		withRootPool = append(withRootPool, args...)
-		args = append(withRootPool, rootPoolArgs(rootPoolLocation(c.RootPoolNamespace))...)
+		args = slices.Concat(args, rootPoolArgs(rootPoolLocation(c.RootPoolNamespace)))
 	}
 
 	// If Multus is enabled we proxy all the command to the mgr sidecar

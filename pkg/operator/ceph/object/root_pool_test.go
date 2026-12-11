@@ -40,7 +40,7 @@ func TestRootPoolArgs(t *testing.T) {
 		"--rgw-zonegroup-root-pool=.rgw.root",
 		"--rgw-zone-root-pool=.rgw.root",
 		"--rgw-period-root-pool=.rgw.root",
-	}, rootPoolArgs(SharedRootPoolLocation()))
+	}, rootPoolArgs(rootPoolLocation("")))
 }
 
 func TestDeriveRootPoolLocation(t *testing.T) {
@@ -80,24 +80,21 @@ func TestParseRootPoolLocation(t *testing.T) {
 	}
 }
 
-func TestRealmRootPoolLocation(t *testing.T) {
+func TestRealmRootPoolNamespace(t *testing.T) {
 	realm := &cephv1.CephObjectRealm{ObjectMeta: metav1.ObjectMeta{Name: "realm-a", Namespace: "rook-ceph"}}
 
 	t.Run("no status yet", func(t *testing.T) {
-		_, err := RealmRootPoolLocation(realm)
+		_, err := RealmRootPoolNamespace(realm)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "has not published")
 	})
 	t.Run("status without a location", func(t *testing.T) {
 		realm.Status = &cephv1.ObjectRealmStatus{Phase: "Ready"}
-		_, err := RealmRootPoolLocation(realm)
+		_, err := RealmRootPoolNamespace(realm)
 		assert.Error(t, err)
 	})
 	t.Run("published shared location", func(t *testing.T) {
 		realm.Status = &cephv1.ObjectRealmStatus{RootPool: ".rgw.root"}
-		location, err := RealmRootPoolLocation(realm)
-		assert.NoError(t, err)
-		assert.Equal(t, ".rgw.root", location)
 		namespace, err := RealmRootPoolNamespace(realm)
 		assert.NoError(t, err)
 		assert.Equal(t, "", namespace)
@@ -110,7 +107,7 @@ func TestRealmRootPoolLocation(t *testing.T) {
 	})
 	t.Run("hand-edited location is refused", func(t *testing.T) {
 		realm.Status = &cephv1.ObjectRealmStatus{RootPool: "bulk-data-pool"}
-		_, err := RealmRootPoolLocation(realm)
+		_, err := RealmRootPoolNamespace(realm)
 		assert.Error(t, err)
 	})
 }

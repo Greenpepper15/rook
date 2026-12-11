@@ -64,12 +64,6 @@ func rootPoolLocation(namespace string) string {
 	return rootPool + ":" + namespace
 }
 
-// SharedRootPoolLocation returns the location of the shared, un-namespaced root pool, the
-// location of every realm provisioned without rootPoolNamespaceStrategy.
-func SharedRootPoolLocation() string {
-	return rootPoolLocation("")
-}
-
 // rootPoolArgs returns the CLI overrides pointing every topology record type at the given root
 // pool location. The same --key=value form is understood by radosgw-admin and by the radosgw
 // daemon.
@@ -88,7 +82,7 @@ func rootPoolArgs(location string) []string {
 func DeriveRootPoolLocation(strategy, realmName string) (string, error) {
 	switch strategy {
 	case "":
-		return rootPoolLocation(""), nil
+		return rootPool, nil
 	case cephv1.RootPoolNamespaceStrategyRealmName:
 		return rootPoolLocation(realmName), nil
 	default:
@@ -109,28 +103,63 @@ func ParseRootPoolLocation(location string) (string, error) {
 	return namespace, nil
 }
 
-// RealmRootPoolLocation reads the root pool location the realm controller published in the
-// realm CR's status. Consumers reach this through the CR reference chain and requeue on error:
-// a realm without a published location has not finished its first reconcile on an operator that
-// knows the field yet.
-func RealmRootPoolLocation(realm *cephv1.CephObjectRealm) (string, error) {
+// RealmRootPoolNamespace reads the RADOS namespace of the root pool location the realm
+// controller published in the realm CR's status. Consumers reach this through the CR reference
+// chain and requeue on error: a realm without a published location has not finished its first
+// reconcile on an operator that knows the field yet.
+func RealmRootPoolNamespace(realm *cephv1.CephObjectRealm) (string, error) {
 	if realm.Status == nil || realm.Status.RootPool == "" {
 		return "", errors.Wrapf(ErrRootPoolLocationNotPublished, "realm %q", realm.Name)
 	}
-	if _, err := ParseRootPoolLocation(realm.Status.RootPool); err != nil {
+	namespace, err := ParseRootPoolLocation(realm.Status.RootPool)
+	if err != nil {
 		return "", errors.Wrapf(err, "realm %q published an invalid root pool location in status.rootPool", realm.Name)
 	}
-	return realm.Status.RootPool, nil
+	return namespace, nil
 }
 
-// RealmRootPoolNamespace is RealmRootPoolLocation reduced to the RADOS namespace, the form the
-// Context carries for radosgw-admin invocations.
-func RealmRootPoolNamespace(realm *cephv1.CephObjectRealm) (string, error) {
-	location, err := RealmRootPoolLocation(realm)
+// ownerRootPoolLocation returns where an owner CR's topology records live. published is the
+// CR's status.rootPool, nil while the CR has no status. The published location wins over the
+// spec. A status without a location marks a CR provisioned before rootPoolNamespaceStrategy
+// existed, which lives at the shared root pool. A CR without a status has provisioned nothing
+// yet, so its spec decides.
+func ownerRootPoolLocation(published *string, strategy, realmName string) (string, error) {
+	if published == nil {
+		return DeriveRootPoolLocation(strategy, realmName)
+	}
+	if *published == "" {
+		return rootPool, nil
+	}
+	return *published, nil
+}
+
+// ReconcileOwnerRootPoolLocation publishes an owner CR's root pool location through publish
+// when status.rootPool does not carry it yet, and runs the location agreement check: a spec
+// whose derived location no longer matches the published one is refused, because topology
+// records cannot be relocated (the CRD immutability rule cannot catch an edit that adds or
+// removes the field). It returns the RADOS namespace of the location.
+func ReconcileOwnerRootPoolLocation(published *string, strategy, realmName string, publish func(location string) error) (string, error) {
+	desired, err := DeriveRootPoolLocation(strategy, realmName)
 	if err != nil {
 		return "", err
 	}
-	return ParseRootPoolLocation(location)
+	location, err := ownerRootPoolLocation(published, strategy, realmName)
+	if err != nil {
+		return "", err
+	}
+	namespace, err := ParseRootPoolLocation(location)
+	if err != nil {
+		return "", errors.Wrap(err, "invalid root pool location in status.rootPool")
+	}
+	if published == nil || *published != location {
+		if err := publish(location); err != nil {
+			return "", errors.Wrapf(err, "failed to publish the root pool location %q", location)
+		}
+	}
+	if location != desired {
+		return "", errors.Errorf("the topology records live at root pool location %q (status.rootPool) but the spec derives %q: topology records cannot be relocated; revert the rootPoolNamespaceStrategy change", location, desired)
+	}
+	return namespace, nil
 }
 
 // listRealmsAtRootPoolLocation runs `radosgw-admin realm list` with the four root pool options

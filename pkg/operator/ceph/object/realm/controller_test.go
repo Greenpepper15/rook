@@ -669,7 +669,7 @@ func TestReconcileRootPoolLocation(t *testing.T) {
 
 		_, err := r.reconcileRootPoolLocation(objectRealm)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to publish the realm's root pool location")
+		assert.Contains(t, err.Error(), "failed to publish the root pool location")
 		// a mutation surviving the failed write would defeat the caller's guard against
 		// writing a rootPool-less first failure status
 		assert.Nil(t, objectRealm.Status)

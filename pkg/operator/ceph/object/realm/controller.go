@@ -290,48 +290,17 @@ func (r *ReconcileObjectRealm) reconcile(request reconcile.Request) (reconcile.R
 	return reconcile.Result{}, *cephObjectRealm, nil
 }
 
-// reconcileRootPoolLocation derives the realm's root pool location from the spec, publishes it
-// in status.rootPool on the realm's first status write, and runs the location agreement check:
-// a spec whose derived location no longer matches the published one is refused, because
-// topology records cannot be relocated (the CRD immutability rule cannot catch an edit that
-// adds or removes the field). It returns the RADOS namespace of the published location, the
-// empty string for the shared root pool.
+// reconcileRootPoolLocation publishes the realm's root pool location on the realm's first
+// status write and runs the location agreement check. It returns the RADOS namespace of the
+// published location, the empty string for the shared root pool.
 func (r *ReconcileObjectRealm) reconcileRootPoolLocation(realm *cephv1.CephObjectRealm) (string, error) {
-	desired, err := object.DeriveRootPoolLocation(realm.Spec.RootPoolNamespaceStrategy, realm.Name)
-	if err != nil {
-		return "", err
-	}
-
-	published := ""
+	var published *string
 	if realm.Status != nil {
-		published = realm.Status.RootPool
-		if published == "" {
-			// the CR has a status but no published location: an operator release that
-			// predates rootPoolNamespaceStrategy provisioned this realm, and such a realm
-			// lives at the shared root pool
-			published = object.SharedRootPoolLocation()
-		}
-	} else {
-		// the CR is new: publish the location derived from the spec before any topology
-		// record is written
-		published = desired
+		published = &realm.Status.RootPool
 	}
-
-	namespace, err := object.ParseRootPoolLocation(published)
-	if err != nil {
-		return "", errors.Wrap(err, "invalid root pool location in status.rootPool")
-	}
-
-	if realm.Status == nil || realm.Status.RootPool != published {
-		if err := r.publishRootPoolLocation(realm, published); err != nil {
-			return "", errors.Wrapf(err, "failed to publish the realm's root pool location %q", published)
-		}
-	}
-
-	if published != desired {
-		return namespace, errors.Errorf("the realm's topology records live at root pool location %q (status.rootPool) but the spec derives %q: topology records cannot be relocated; revert the rootPoolNamespaceStrategy change", published, desired)
-	}
-	return namespace, nil
+	return object.ReconcileOwnerRootPoolLocation(published, realm.Spec.RootPoolNamespaceStrategy, realm.Name, func(location string) error {
+		return r.publishRootPoolLocation(realm, location)
+	})
 }
 
 // publishRootPoolLocation records the realm's resolved root pool location in status.rootPool

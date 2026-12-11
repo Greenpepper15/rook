@@ -265,24 +265,16 @@ func getMultisiteForObjectStore(ctx context.Context, clusterdContext *clusterd.C
 	}
 
 	// single-site: the store owns rootPoolNamespaceStrategy and the realm is named after the
-	// store. The published status.rootPool is the source of truth, so the consumers of this
+	// store. The published status.rootPool wins over the spec, so the consumers of this
 	// context keep operating at the records' real location even while the owner refuses a
-	// disagreeing spec; the spec seeds only a store that has not published yet (the owner
-	// publishes before the first topology write).
-	location := ""
+	// disagreeing spec.
+	var published *string
 	if store.Status != nil {
-		location = store.Status.RootPool
-		if location == "" {
-			// a status without a published location marks a store provisioned before
-			// rootPoolNamespaceStrategy existed, pinned to the shared root pool
-			location = SharedRootPoolLocation()
-		}
-	} else {
-		derived, err := DeriveRootPoolLocation(spec.RootPoolNamespaceStrategy, name)
-		if err != nil {
-			return "", "", "", "", err
-		}
-		location = derived
+		published = &store.Status.RootPool
+	}
+	location, err := ownerRootPoolLocation(published, spec.RootPoolNamespaceStrategy, name)
+	if err != nil {
+		return "", "", "", "", err
 	}
 	rootPoolNamespace, err := ParseRootPoolLocation(location)
 	if err != nil {

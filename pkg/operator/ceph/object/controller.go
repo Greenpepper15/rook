@@ -776,47 +776,19 @@ func (r *ReconcileCephObjectStore) reconcileCreateObjectStore(cephObjectStore *c
 	return reconcile.Result{}, nil
 }
 
-// reconcileRootPoolLocation resolves a single-site store's root pool location from its spec,
-// publishes it in status.rootPool before the store's first generic status write, and runs the
-// location agreement check: a spec whose derived location no longer matches the published one
-// is refused, because topology records cannot be relocated (the CRD immutability rule cannot
-// catch an edit that adds or removes the field). Multisite stores follow the realm CR's
-// published location instead, and external stores provision no topology records.
+// reconcileRootPoolLocation publishes a single-site store's root pool location before the
+// store's first generic status write and runs the location agreement check. Multisite stores
+// follow the realm CR's published location instead, and external stores provision no topology
+// records.
 func (r *ReconcileCephObjectStore) reconcileRootPoolLocation(cephObjectStore *cephv1.CephObjectStore, nsName types.NamespacedName) error {
-	desired, err := DeriveRootPoolLocation(cephObjectStore.Spec.RootPoolNamespaceStrategy, cephObjectStore.Name)
-	if err != nil {
-		return err
-	}
-
-	published := ""
+	var published *string
 	if cephObjectStore.Status != nil {
-		published = cephObjectStore.Status.RootPool
-		if published == "" {
-			// the CR has a status but no published location: an operator release that
-			// predates rootPoolNamespaceStrategy provisioned this store, and such a store's
-			// realm lives at the shared root pool
-			published = SharedRootPoolLocation()
-		}
-	} else {
-		// the CR is new: publish the location derived from the spec before any other status
-		// write and before any topology record is written
-		published = desired
+		published = &cephObjectStore.Status.RootPool
 	}
-
-	currentlyPublished := ""
-	if cephObjectStore.Status != nil {
-		currentlyPublished = cephObjectStore.Status.RootPool
-	}
-	if currentlyPublished != published {
-		if err := r.publishRootPoolLocation(nsName, published); err != nil {
-			return errors.Wrapf(err, "failed to publish the store's root pool location %q", published)
-		}
-	}
-
-	if published != desired {
-		return errors.Errorf("the object store's topology records live at root pool location %q (status.rootPool) but the spec derives %q: topology records cannot be relocated; revert the rootPoolNamespaceStrategy change", published, desired)
-	}
-	return nil
+	_, err := ReconcileOwnerRootPoolLocation(published, cephObjectStore.Spec.RootPoolNamespaceStrategy, cephObjectStore.Name, func(location string) error {
+		return r.publishRootPoolLocation(nsName, location)
+	})
+	return err
 }
 
 // publishRootPoolLocation records the resolved root pool location in the store's
